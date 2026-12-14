@@ -62,7 +62,7 @@ mod mac {
 
     /// One attribute of `path`, unless it is missing or too large.
     fn read(path: &Path, name: &str) -> Option<Vec<u8>> {
-        let size = rustix::fs::getxattr(path, name, &mut [0u8; 0][..]).ok()?;
+        let size = rustix::fs::getxattr_query(path, name).ok()?;
         if size > MAX_VALUE {
             return None;
         }
