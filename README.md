@@ -73,9 +73,9 @@ CRCs, and add no checksums of their own.
 ## Requirements
 
 - [Yazi](https://yazi-rs.github.io/docs/installation) 26.9.1, or the nightly build of
-  2026-11-10. Yazi's custom filesystem API is experimental, so other versions need testing
+  2026-12-14. Yazi's custom filesystem API is experimental, so other versions need testing
   first.
-- The official 7-Zip `7zz` on PATH. The test suite runs against 7-Zip 26.05 and Debian
+- The official 7-Zip `7zz` on PATH. The test suite runs against 7-Zip 26.06 and Debian
   13's 7zip 25.01.
 - Yazi's usual [preview tools](https://yazi-rs.github.io/docs/installation) for the file
   types you view.
@@ -159,7 +159,7 @@ Install the official 7-Zip build. On x86_64:
 
 ```sh
 mkdir -p "$HOME/.local/bin"
-curl -fsSL https://github.com/ip7z/7zip/releases/download/26.05/7z2605-linux-x64.tar.xz | tar -xJ -C "$HOME/.local/bin" 7zz
+curl -fsSL https://github.com/ip7z/7zip/releases/download/26.06/7z2606-linux-x64.tar.xz | tar -xJ -C "$HOME/.local/bin" 7zz
 ```
 
 Other architectures have their own [official 7-Zip downloads](https://www.7-zip.org/download.html).
@@ -181,7 +181,7 @@ macOS take RARLAB's build for Apple Silicon:
 
 ```sh
 mkdir -p "$HOME/.local/bin"
-curl -fsSL https://www.rarlab.com/rar/rarmacos-arm-723.tar.gz | tar -xz -C /tmp
+curl -fsSL https://www.rarlab.com/rar/rarmacos-arm64-730.tar.gz | tar -xz -C /tmp
 install -m 755 /tmp/rar/rar "$HOME/.local/bin/rar"
 ```
 
