@@ -284,12 +284,14 @@ function A:edit_member(api, archive, hovered)
 	local size, copy_err = api.extract { from = hovered, to = Path.os(target), overwrite = false, preserve_metadata = true }
 	if size == nil then return api.notify(fail(tostring(copy_err))) end
 	local before = api.stat_at(Url(target))
+	-- The shell reads the editor's command with its own quoting, as Git does.
 	local permit = ui.hide()
-	local child, spawn_err = Command("sh"):arg("-c"):arg('exec ${VISUAL:-${EDITOR:-vi}} "$1"'):arg("sh"):arg(target)
+	local child, spawn_err = Command("sh"):arg("-c"):arg('eval "${VISUAL:-${EDITOR:-vi}} \\"\\$1\\""'):arg("sh"):arg(target)
 		:stdin(Command.INHERIT):stdout(Command.INHERIT):stderr(Command.INHERIT):spawn()
-	if child then child:wait() end
+	local status = child and child:wait()
 	permit:drop()
 	if not child then return api.notify(fail("Cannot start the editor: " .. tostring(spawn_err))) end
+	if not status or not status.success then return api.notify(fail("The editor failed, so nothing was staged")) end
 	local after = api.stat_at(Url(target))
 	if not after then return api.notify(fail("The editor left no file to stage")) end
 	if before and after.len == before.len and api.seconds(after.mtime) == api.seconds(before.mtime) then

@@ -77,8 +77,8 @@ def run():
         request = {"op": "create", "sources": [str(sources / "tagged-dir")], "destination": str(tagged),
             "format": "zip", "options": {"level": 5}}
         subprocess.run([REPO / "target/debug/zippity"], input=json.dumps(request).encode(), capture_output=True, check=True)
-        # An editor that appends a line and leaves.
-        editor = root / "editor.sh"
+        # An editor that appends a line and leaves, under a path that needs its quotes.
+        editor = root / "line editor.sh"
         editor.write_text('#!/bin/sh\nprintf "Edited in the editor.\\n" >> "$1"\n')
         editor.chmod(0o755)
         originals = {path: path.read_bytes() for path in (archive, encrypted)}
@@ -107,7 +107,7 @@ def run():
         env = os.environ.copy()
         env.update(
             YAZI_CONFIG_HOME=str(config),
-            EDITOR=str(editor),
+            EDITOR=f'"{editor}"',
             XDG_CACHE_HOME=str(root / "cache"),
             XDG_STATE_HOME=str(root / "state"),
             TMPDIR=str(root / "tmp"),
