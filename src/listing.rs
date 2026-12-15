@@ -34,6 +34,10 @@ pub struct Entry {
     /// CRC-32 of the member's data, when the format stores one.
     #[serde(skip)]
     pub crc: Option<u32>,
+    /// Bytes the listing counts for the member in the archive. A solid block counts all of
+    /// its bytes for its first member.
+    #[serde(skip)]
+    pub packed: Option<u64>,
     /// Members of one group decode as one solid stream: a 7z block or a RAR solid run.
     #[serde(skip)]
     pub group: Option<u64>,
@@ -227,6 +231,7 @@ pub fn parse(text: &str, unnamed: &str) -> Result<Listing> {
             finder: false,
             position: 0,
             crc: None,
+            packed: None,
             group: None,
         };
         entries.insert(parent, entry);
@@ -341,6 +346,9 @@ fn entry(fields: &Fields, unnamed: &str) -> Result<Parsed> {
         crc: fields
             .get("CRC")
             .and_then(|value| u32::from_str_radix(value, 16).ok()),
+        packed: fields
+            .get("Packed Size")
+            .and_then(|value| value.parse().ok()),
         group: fields.get("Block").and_then(|value| value.parse().ok()),
         mode: unix_mode.and_then(parse_mode),
         link: symlink.then(|| {

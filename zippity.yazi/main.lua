@@ -1131,6 +1131,64 @@ end
 
 function M:seek() end
 
+-- Shows what the archive holds for the hovered member, or for a folder and everything
+-- below it, and the archive's own format and size.
+function M:spot(job)
+	local rows = {}
+	local function title(text) rows[#rows + 1] = ui.Row({ text }):style(ui.Style():fg("green")) end
+	local function row(label, value) rows[#rows + 1] = ui.Row { "  " .. label .. ":", value } end
+	local item, err = locate(job.file.url)
+	if not item then
+		title("Archive member")
+		row("Error", err.message)
+	else
+		local entry, record = item.entry, item.record
+		local counted
+		if record.edit_time then
+			-- An edit session shows what it holds now, which the archive does not hold yet,
+			-- so it has no packed sizes or checksums to show.
+			counted = { files = 0, folders = 0, size = 0 }
+			for _, members in pairs(entry.directory and subtree(item.archive, item.member) or { { entry } }) do
+				for _, member in ipairs(members) do
+					if member.directory then
+						counted.folders = counted.folders + 1
+					else
+						counted.files, counted.size = counted.files + 1, counted.size + member.size
+					end
+				end
+			end
+		else
+			counted = rpc { op = "info", archive = record.source.archive, revision = record.source.revision,
+				password = password(item.archive), member = item.member, cache = record.cache }
+		end
+		local size = counted and counted.size or entry.size
+		title(entry.directory and "Folder" or "Member")
+		row("Path", item.member)
+		if counted and entry.directory then
+			row("Holds", string.format("%d %s, %d %s", counted.files, counted.files == 1 and "file" or "files",
+				counted.folders, counted.folders == 1 and "folder" or "folders"))
+		end
+		row("Size", entry.unknown_size and "Unknown until decompressed" or ya.readable_size(size))
+		if counted and counted.packed and size > 0 then
+			row("Packed", string.format("%s, %d%%", ya.readable_size(counted.packed), math.floor(counted.packed * 100 / size + 0.5)))
+		end
+		if entry.modified then row("Modified", os.date("%Y-%m-%d %H:%M:%S", math.floor(entry.modified))) end
+		if entry.mode then row("Mode", string.format("%o", entry.mode)) end
+		if counted and counted.crc then row("CRC-32", string.format("%08X", counted.crc)) end
+		if entry.encrypted then row("Encrypted", "Yes") end
+		if entry.link then row("Link", entry.link) end
+		local stored = 0
+		for _, volume in ipairs(record.source.volumes) do stored = stored + volume.size end
+		rows[#rows + 1] = ui.Row {}
+		title("Archive")
+		row("Format", record.source.format)
+		row("Size", ya.readable_size(stored) .. (#record.source.volumes > 1 and " in " .. #record.source.volumes .. " volumes" or ""))
+		if (record.hidden or 0) > 0 then row("Hidden", tostring(record.hidden)) end
+	end
+	ya.spot_table(job, ui.Table(rows):area(ui.Pos { "center", w = 60, h = 20 }):row(1):col(1)
+		:col_style(th.spot.tbl_col):cell_style(th.spot.tbl_cell):widths { ui.Constraint.Length(14), ui.Constraint.Fill(1) })
+end
+
 api.context, api.selection, api.clipboard = context, selection, clipboard
 api.rpc, api.ensure, api.locate = rpc, ensure, locate
 api.password, api.prompt, api.notify = password, prompt, notify

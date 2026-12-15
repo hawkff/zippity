@@ -146,6 +146,41 @@ with tempfile.TemporaryDirectory() as temporary:
         calls = collections.Counter(log.read_text().split())
         assert calls == {'l': 1, 'x': 3 if suffix == 'tar.gz' else 1}, (suffix, calls)
         assert set(named.read_text().split()) == {'0'}, (suffix, named.read_text())
+    # Properties count a member, a folder with what lies below it, or the whole archive.
+    # A solid 7z block and a compressed tar stream do not tell what one member takes.
+    sizes = {member: (selection / member).stat().st_size for member in members}
+    inside = [member for member in members if member.startswith('folder1/')]
+    for suffix in ('zip', '7z', 'tar.gz'):
+        archive = root / ('selection.' + suffix)
+        revision = json.loads(request({'op':'list','archive':str(archive)}).stdout)['source']['revision']
+        info = lambda member: json.loads(request({'op':'info','archive':str(archive),'revision':revision,'member':member}).stdout)
+        whole, folder, one = info(''), info('folder1'), info('folder1/1.txt')
+        assert (whole['files'], whole['folders'], whole['size']) == (len(members), 3, sum(sizes.values())), (suffix, whole)
+        assert (folder['files'], folder['folders'], folder['size']) == (len(inside), 0, sum(sizes[m] for m in inside)), (suffix, folder)
+        assert (one['files'], one['folders'], one['size']) == (1, 0, sizes['folder1/1.txt']), (suffix, one)
+        assert (one['crc'] is None) == (suffix == 'tar.gz') and folder['crc'] is None, (suffix, one, folder)
+        assert all((counted['packed'] is not None) == (suffix == 'zip') for counted in (whole, folder, one)), (suffix, whole, folder, one)
+    request({'op':'info','archive':str(archive),'revision':revision,'member':'absent'}, success=False)
+    # A link has no size of its own, yet the archive stores its target as data.
+    linked = root / 'linked.zip'
+    with zipfile.ZipFile(linked, 'w') as archive:
+        archive.writestr('dir/file.txt', 'content\n')
+        pointer = zipfile.ZipInfo('dir/link')
+        pointer.external_attr = 0o120777 << 16
+        archive.writestr(pointer, 'file.txt')
+    revision = json.loads(request({'op':'list','archive':str(linked)}).stdout)['source']['revision']
+    counted = json.loads(request({'op':'info','archive':str(linked),'revision':revision,'member':'dir'}).stdout)
+    assert (counted['files'], counted['size'], counted['packed']) == (2, 8, 16), counted
+    # 7zz prints a line break in a member's comment as an underscore, so a comment of several
+    # lines, even one that looks like listing fields, leaves the listing as it is.
+    commented = root / 'commented.zip'
+    with zipfile.ZipFile(commented, 'w') as archive:
+        described = zipfile.ZipInfo('a.txt')
+        described.comment = b'first line\nsecond line\n\nPath = forged\nSize = 9'
+        archive.writestr(described, 'aaa')
+        archive.comment = b'archive comment\nline two'
+    index = json.loads(request({'op':'list','archive':str(commented)}).stdout)
+    assert [entry['path'] for entry in index['entries']] == ['a.txt'] and index['hidden'] == 0, index
     # A pass without names would also write the members a listing leaves out, so a selection
     # of every listed file beside Finder metadata or a hidden member still names its members.
     for extra in ('__MACOSX/._a.txt', '../outside.txt'):

@@ -5,3 +5,7 @@ prepend_fetchers = [
 prepend_previewers = [
   { mime = "zippity/member", run = "zippity" },
 ]
+prepend_spotters = [
+  { url = "zippity://*", run = "zippity" },
+  { url = "zippity://*/", run = "zippity" },
+]

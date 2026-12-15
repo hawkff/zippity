@@ -227,6 +227,7 @@ fn input_entry(path: &str, source: &Path, stamp: &str) -> Result<Entry> {
         position: 0,
         unknown_size: false,
         crc: None,
+        packed: None,
         group: None,
     })
 }
@@ -297,7 +298,7 @@ pub fn stage(sources: &[PathBuf], prefix: &str, skip_finder_files: bool) -> Resu
     Ok(changes)
 }
 
-fn under(path: &str, parent: &str) -> bool {
+pub(crate) fn under(path: &str, parent: &str) -> bool {
     path == parent
         || path
             .strip_prefix(parent)
@@ -430,6 +431,7 @@ pub fn plan(index: &engine::Index, changes: &[Change]) -> Result<Vec<Planned>> {
                     position: 0,
                     unknown_size: false,
                     crc: None,
+                    packed: None,
                     group: None,
                 },
                 origin: None,
@@ -1417,6 +1419,7 @@ mod tests {
             position: 0,
             unknown_size: false,
             crc: None,
+            packed: None,
             group: None,
         };
         let index = engine::Index {
