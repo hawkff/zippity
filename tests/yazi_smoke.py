@@ -347,6 +347,11 @@ def run():
             assert editable.read_bytes() == original_editable
             keys("g", "g")
             wait(lambda: "newdir" in screen().splitlines()[-1], "Draft directory was not selected")
+            # The properties of a folder in an edit session count what the session holds.
+            keys("Tab")
+            wait(lambda: "1 file, 0 folders" in screen(), "The staged folder's properties are missing")
+            keys("Tab")
+            wait(lambda: "1 file, 0 folders" not in screen(), "The staged folder's properties did not close")
             keys("F4")
             wait(lambda: "preserves safe permissions" in screen(), "Metadata preservation did not turn on")
             keys("y", "F6")

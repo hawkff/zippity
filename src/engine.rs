@@ -444,11 +444,12 @@ pub fn properties(
         .filter(inside)
         .partition(|entry| entry.directory);
     // A compressed tar packs its members as one stream, and a solid block counts its bytes
-    // for one member, so neither tells what a single member takes.
+    // for one member, so neither tells what a single member takes. An empty file may list
+    // no packed size; a link is empty here but may store its target as data.
     let streamed = index.source.format.compressed_tar();
-    let packed = |entry: &&Entry| match entry.size {
-        0 => Some(0),
-        _ => entry.packed.filter(|_| !streamed && entry.group.is_none()),
+    let packed = |entry: &&Entry| {
+        let own = entry.packed.filter(|_| !streamed && entry.group.is_none());
+        own.or((entry.size == 0).then_some(0))
     };
     Ok(Properties {
         files: files.len(),

@@ -1143,13 +1143,31 @@ function M:spot(job)
 		row("Error", err.message)
 	else
 		local entry, record = item.entry, item.record
-		-- A file staged in an edit session is not in the archive yet, so only its own size counts.
-		local counted = not entry.input and rpc { op = "info", archive = record.source.archive, revision = record.source.revision,
-			password = password(item.archive), member = entry.origin or item.member, cache = record.cache }
+		local counted
+		if record.edit_time then
+			-- An edit session shows what it holds now, which the archive does not hold yet,
+			-- so it has no packed sizes or checksums to show.
+			counted = { files = 0, folders = 0, size = 0 }
+			for _, members in pairs(entry.directory and subtree(item.archive, item.member) or { { entry } }) do
+				for _, member in ipairs(members) do
+					if member.directory then
+						counted.folders = counted.folders + 1
+					else
+						counted.files, counted.size = counted.files + 1, counted.size + member.size
+					end
+				end
+			end
+		else
+			counted = rpc { op = "info", archive = record.source.archive, revision = record.source.revision,
+				password = password(item.archive), member = item.member, cache = record.cache }
+		end
 		local size = counted and counted.size or entry.size
 		title(entry.directory and "Folder" or "Member")
 		row("Path", item.member)
-		if counted and entry.directory then row("Holds", string.format("%d files, %d folders", counted.files, counted.folders)) end
+		if counted and entry.directory then
+			row("Holds", string.format("%d %s, %d %s", counted.files, counted.files == 1 and "file" or "files",
+				counted.folders, counted.folders == 1 and "folder" or "folders"))
+		end
 		row("Size", entry.unknown_size and "Unknown until decompressed" or ya.readable_size(size))
 		if counted and counted.packed and size > 0 then
 			row("Packed", string.format("%s, %d%%", ya.readable_size(counted.packed), math.floor(counted.packed * 100 / size + 0.5)))

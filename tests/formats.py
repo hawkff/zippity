@@ -161,6 +161,16 @@ with tempfile.TemporaryDirectory() as temporary:
         assert (one['crc'] is None) == (suffix == 'tar.gz') and folder['crc'] is None, (suffix, one, folder)
         assert all((counted['packed'] is not None) == (suffix == 'zip') for counted in (whole, folder, one)), (suffix, whole, folder, one)
     request({'op':'info','archive':str(archive),'revision':revision,'member':'absent'}, success=False)
+    # A link has no size of its own, yet the archive stores its target as data.
+    linked = root / 'linked.zip'
+    with zipfile.ZipFile(linked, 'w') as archive:
+        archive.writestr('dir/file.txt', 'content\n')
+        pointer = zipfile.ZipInfo('dir/link')
+        pointer.external_attr = 0o120777 << 16
+        archive.writestr(pointer, 'file.txt')
+    revision = json.loads(request({'op':'list','archive':str(linked)}).stdout)['source']['revision']
+    counted = json.loads(request({'op':'info','archive':str(linked),'revision':revision,'member':'dir'}).stdout)
+    assert (counted['files'], counted['size'], counted['packed']) == (2, 8, 16), counted
     # 7zz prints a line break in a member's comment as an underscore, so a comment of several
     # lines, even one that looks like listing fields, leaves the listing as it is.
     commented = root / 'commented.zip'
