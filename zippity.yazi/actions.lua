@@ -183,7 +183,7 @@ function A:reader(api, item, offset, length)
 	if not current or current.revision ~= item.record.source.revision or not api.stat_at(Url(current.root)) then
 		if current then api.rpc { op = "clean_cache", directory = current.root } end
 		-- Nothing reads the reader's stderr here, so it must not fill a pipe and block.
-		local child, err = Command("zippity"):arg("--serve"):stdin(Command.PIPED):stdout(Command.PIPED):stderr(Command.NULL):spawn()
+		local child, err = api.helper():arg("--serve"):stdin(Command.PIPED):stdout(Command.PIPED):stderr(Command.NULL):spawn()
 		if not child then return nil, fail(tostring(err)) end
 		local encoded = ya.json_encode { archive = item.record.source.archive, revision = item.record.source.revision, password = api.password(item.archive) }
 		local ok, write_err = child:write_all(encoded .. "\n")
@@ -311,13 +311,13 @@ local function ask(api, default)
 	end
 	local destination = input("New archive path", default(format))
 	if not destination then return end
-	-- The last settings for each format are offered again until Yazi restarts.
+	-- The last settings for each format are offered again.
 	local key = "compression:" .. format
-	local compression = input("Compression level: 0, 1, 3, 5, 7, 9; then method= dict= word= solid=", state_get("options", key) or "5")
+	local compression = input("Compression level: 0, 1, 3, 5, 7, 9; then method= dict= word= solid=", api.setting(key) or "5")
 	if not compression then return end
 	local options, compression_err = A:compression(compression)
 	if not options then return api.notify(fail(compression_err)) end
-	state_set("options", key, compression)
+	api.setting(key, compression, true)
 	local encrypt = ya.which { cands = { { on = "n", desc = "No encryption" }, { on = "a", desc = "AES encryption" }, { on = "z", desc = "ZipCrypto, ZIP only" } } }
 	if not encrypt then return end
 	local password
@@ -343,7 +343,7 @@ local function ask(api, default)
 	end
 	options.encrypt_headers, options.zip_crypto = headers, encrypt == 3
 	options.volume_bytes = volume > 0 and volume * 1024 * 1024 or nil
-	state_set("options", "last_format", format)
+	api.setting("last_format", format, true)
 	return { format = format, destination = destination, password = password, options = options }
 end
 
@@ -377,8 +377,8 @@ function A:quick(api)
 	local sources, selected, cwd = inputs(api)
 	if not sources then return end
 	local folder = #selected == 1 and selected[1].parent or cwd
-	local format = state_get("options", "last_format") or "zip"
-	local options = self:compression(state_get("options", "compression:" .. format) or "5")
+	local format = api.setting("last_format") or "zip"
+	local options = self:compression(api.setting("compression:" .. format) or "5")
 	local base = #selected == 1 and selected[1].name or "archive"
 	for attempt = 0, 99 do
 		local name = (attempt == 0 and base or base .. "_" .. attempt) .. "." .. format
@@ -444,13 +444,11 @@ function A:entry(api, action)
 		return self:discard(api, archive)
 	end
 	if action == "metadata" then
-		local enabled = not state_get("options", "preserve_metadata")
-		state_set("options", "preserve_metadata", enabled)
+		local enabled = api.setting("preserve_metadata", not api.setting("preserve_metadata"), true)
 		return ya.notify { title = "Zippity", content = enabled and "Extraction preserves safe permissions and modification times." or "Extraction uses private file permissions.", level = "info", timeout = 5 }
 	end
 	if action == "damaged" then
-		local enabled = not state_get("options", "keep_damaged")
-		state_set("options", "keep_damaged", enabled)
+		local enabled = api.setting("keep_damaged", not api.setting("keep_damaged"), true)
 		return ya.notify { title = "Zippity", content = enabled and "Paste saves what it can decode of a damaged member as name.damaged. Those copies are not verified."
 			or "Paste skips damaged members without partial copies.", level = "info", timeout = 5 }
 	end
@@ -484,9 +482,6 @@ function A:entry(api, action)
 		if ya.confirm { pos = { "center", w = 55, h = 8 }, title = "Stage archive deletion?", body = "The source changes only after Save." } then self:stage(api, archive, changes) end
 	end
 end
-
-function A:preserve_metadata() return state_get("options", "preserve_metadata") == true end
-function A:keep_damaged() return state_get("options", "keep_damaged") == true end
 
 local function unsuffixed(name)
 	local lower = name:lower()
