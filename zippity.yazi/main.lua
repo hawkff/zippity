@@ -832,6 +832,9 @@ function M:extract_to(files, cwd)
 	local value, event = ya.input { pos = { "center", w = 65 }, title = "Extract into folder",
 		value = cwd.spec.is_regular and tostring(cwd.path) or "", history = "" }
 	if event ~= 1 or value == "" then return end
+	-- Yazi 26.9.1 expands variables but not the home folder.
+	local home = os.getenv("HOME")
+	if home and (value == "~" or value:sub(1, 2) == "~/") then value = home .. value:sub(2) end
 	local folder = fs.expand_url(value)
 	local path = tostring(folder.path)
 	if path:sub(1, 1) ~= "/" then

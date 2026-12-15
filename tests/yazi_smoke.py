@@ -26,7 +26,7 @@ def run():
     with tempfile.TemporaryDirectory(prefix="zippity-smoke-") as temporary:
         root = Path(temporary).resolve()
         config, data, out = (root / name for name in ("config", "data", "out"))
-        for path in (config, data, out, root / "tmp", root / "state", root / "cache"):
+        for path in (config, data, out, root / "tmp", root / "state", root / "cache", root / "home"):
             path.mkdir()
         # A destination folder with a link to a folder elsewhere and a link that leads nowhere.
         linked, elsewhere = root / "linked", root / "elsewhere"
@@ -105,6 +105,7 @@ def run():
             XDG_CACHE_HOME=str(root / "cache"),
             XDG_STATE_HOME=str(root / "state"),
             TMPDIR=str(root / "tmp"),
+            HOME=str(root / "home"),
             PATH=str(REPO / "target/debug") + os.pathsep + env["PATH"],
         )
         for tool in ("yazi", "zippity", "7zz", "file", "tmux"):
@@ -296,8 +297,9 @@ def run():
                     wait(lambda path=path: tagged(path), f"{path.name} did not get its Finder tags")
 
             # Alt-o asks for a folder, makes it, and unpacks the hovered archive into it. A
-            # relative path counts from the current folder, and variables expand.
-            for typed, landed in (("chosen/deep", data / "chosen/deep"), ("$TMPDIR/picked", root / "tmp/picked")):
+            # relative path counts from the current folder, and variables and ~ expand.
+            for typed, landed in (("chosen/deep", data / "chosen/deep"), ("$TMPDIR/picked", root / "tmp/picked"),
+                    ("~/picked", root / "home/picked")):
                 keys("F1")
                 wait(lambda: "tagged.zip" in screen().splitlines()[-1], "Tagged archive was not hovered again")
                 keys("M-o")
