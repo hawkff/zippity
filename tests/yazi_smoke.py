@@ -77,6 +77,10 @@ def run():
         request = {"op": "create", "sources": [str(sources / "tagged-dir")], "destination": str(tagged),
             "format": "zip", "options": {"level": 5}}
         subprocess.run([REPO / "target/debug/zippity"], input=json.dumps(request).encode(), capture_output=True, check=True)
+        # An editor that appends a line and leaves.
+        editor = root / "editor.sh"
+        editor.write_text('#!/bin/sh\nprintf "Edited in the editor.\\n" >> "$1"\n')
+        editor.chmod(0o755)
         originals = {path: path.read_bytes() for path in (archive, encrypted)}
         keymap = (config / "keymap.toml").read_text()
         shortcuts = "\n".join(
@@ -103,12 +107,14 @@ def run():
         env = os.environ.copy()
         env.update(
             YAZI_CONFIG_HOME=str(config),
+            EDITOR=str(editor),
             XDG_CACHE_HOME=str(root / "cache"),
             XDG_STATE_HOME=str(root / "state"),
             TMPDIR=str(root / "tmp"),
             HOME=str(root / "home"),
             PATH=str(REPO / "target/debug") + os.pathsep + env["PATH"],
         )
+        env.pop("VISUAL", None)
         for tool in ("yazi", "zippity", "7zz", "file", "tmux"):
             assert shutil.which(tool, path=env["PATH"]), f"{tool} is required"
         socket = f"zippity-smoke-{os.getpid()}"
@@ -397,6 +403,15 @@ def run():
             wait(lambda: "[UNSAVED" not in screen(), "Added input was not saved")
             with ZipFile(editable) as saved:
                 assert saved.read("additional.txt") == b"Added through Yazi.\n"
+            # Alt-v opens the hovered member in $EDITOR and stages what the editor saved.
+            keys("G")
+            wait(lambda: "two.txt" in screen().splitlines()[-1], "The member to edit was not hovered")
+            keys("M-v")
+            wait(lambda: "[UNSAVED 1]" in screen(), "The edited member was not staged")
+            keys("M-s")
+            wait(lambda: "[UNSAVED" not in screen(), "The edited member was not saved")
+            with ZipFile(editable) as saved:
+                assert saved.read("two.txt") == b"Keep this member.\nEdited in the editor.\n"
 
             keys("F5")
             wait(lambda: "additional.txt" in screen().splitlines()[-1], "Creation input was not selected")

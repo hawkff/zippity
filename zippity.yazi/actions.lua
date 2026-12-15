@@ -267,6 +267,40 @@ function A:edit(api, archive)
 	ya.emit("refresh", {})
 end
 
+-- Opens the hovered member in $VISUAL or $EDITOR and stages what the editor saved as the
+-- member's replacement. An edit session starts if none is open.
+function A:edit_member(api, archive, hovered)
+	if not state_get("drafts", archive) then self:edit(api, archive) end
+	if not state_get("drafts", archive) then return end
+	local item, err = api.locate(hovered)
+	if not item then return api.notify(err) end
+	if item.entry.directory or item.entry.link then return api.notify(fail("Only a file opens in the editor")) end
+	-- The copy keeps the member's name, which tells the editor the file type, and its
+	-- archived permissions, which the replacement then carries.
+	local folder, cache_err = api.rpc { op = "cache" }
+	if not folder then return api.notify(cache_err) end
+	api.track_cache(folder.path, item.record.source.archive)
+	local target = folder.path .. "/" .. item.member:match("[^/]+$")
+	local size, copy_err = api.extract { from = hovered, to = Path.os(target), overwrite = false, preserve_metadata = true }
+	if size == nil then return api.notify(fail(tostring(copy_err))) end
+	local before = api.stat_at(Url(target))
+	local permit = ui.hide()
+	local child, spawn_err = Command("sh"):arg("-c"):arg('exec ${VISUAL:-${EDITOR:-vi}} "$1"'):arg("sh"):arg(target)
+		:stdin(Command.INHERIT):stdout(Command.INHERIT):stderr(Command.INHERIT):spawn()
+	if child then child:wait() end
+	permit:drop()
+	if not child then return api.notify(fail("Cannot start the editor: " .. tostring(spawn_err))) end
+	local after = api.stat_at(Url(target))
+	if not after then return api.notify(fail("The editor left no file to stage")) end
+	if before and after.len == before.len and api.seconds(after.mtime) == api.seconds(before.mtime) then
+		return ya.notify { title = "Zippity", content = "The member is unchanged.", level = "info", timeout = 4 }
+	end
+	local changes, stage_err = api.rpc { op = "stage", sources = { target }, prefix = "" }
+	if not changes then return api.notify(stage_err) end
+	changes[1].path = item.member
+	return self:stage(api, archive, changes)
+end
+
 function A:stage(api, archive, additions)
 	local draft = state_get("drafts", archive)
 	if not draft then return api.notify(fail("Begin an edit session before changing the archive")) end
@@ -498,10 +532,10 @@ function A:entry(api, action)
 			{ on = "p", desc = "Replace hovered member with yanked file" }, { on = "s", desc = "Save pending changes" },
 			{ on = "x", desc = "Discard pending changes" }, { on = "m", desc = "Toggle extraction metadata preservation" },
 			{ on = "k", desc = "Toggle partial copies of damaged members" }, { on = "c", desc = "Save as a new archive" },
-			{ on = "n", desc = "Choose the encoding of old member names" },
+			{ on = "n", desc = "Choose the encoding of old member names" }, { on = "v", desc = "Edit hovered member in $EDITOR" },
 		} }
 		if not choice then return end
-		action = ({ "search", "check", "edit", "add", "rename", "delete", "replace", "save", "discard", "metadata", "damaged", "save_as", "names" })[choice]
+		action = ({ "search", "check", "edit", "add", "rename", "delete", "replace", "save", "discard", "metadata", "damaged", "save_as", "names", "edit-member" })[choice]
 	end
 	if action == "save_as" then return self:save_as(api, archive) end
 	if action == "names" then return self:names(api, archive) end
@@ -534,6 +568,7 @@ function A:entry(api, action)
 	end
 	if not hovered or not api.is_archive(hovered) then return api.notify(fail("Select an archive member")) end
 	local _, member = api.address(hovered)
+	if action == "edit-member" then return self:edit_member(api, archive, hovered) end
 	if action == "replace" then return self:add(api, archive, "", member) end
 	if action == "rename" then
 		local target = input("New member path", member)
