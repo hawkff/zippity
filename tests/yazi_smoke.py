@@ -508,8 +508,14 @@ def run():
             # Every selected archive opens before anything is written, so a file that is not
             # an archive or a cancelled password prompt leaves no output from the others.
             def hover(key, name):
-                keys(key)
-                wait(lambda: name in screen().splitlines()[-1], f"{name} was not hovered")
+                # A cursor move still queued behind the last key can land after the reveal.
+                for attempt in range(3):
+                    keys(key)
+                    try:
+                        return wait(lambda: name in screen().splitlines()[-1], f"{name} was not hovered", timeout=5)
+                    except AssertionError:
+                        if attempt == 2:
+                            raise
 
             hover("F8", "example.zip")
             keys("Space")

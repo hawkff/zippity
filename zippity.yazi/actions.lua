@@ -374,6 +374,12 @@ local function ask(api, default, alone)
 	return { format = format, destination = destination, password = password, options = options }
 end
 
+-- Whether the selection is one file, which a single compressed file can hold.
+local function alone(api, selected)
+	local only = #selected == 1 and api.stat_at(selected[1])
+	return only and not only.is_dir and not only.is_link
+end
+
 -- The selected local inputs as paths, with the selection and the current folder.
 local function inputs(api)
 	local selected, cwd = api.selection()
@@ -389,8 +395,7 @@ end
 function A:create(api)
 	local sources, selected, cwd = inputs(api)
 	if not sources then return end
-	local only = #selected == 1 and api.stat_at(selected[1])
-	local choice = ask(api, function(format) return tostring(cwd:join("archive." .. format)) end, only and not only.is_dir and not only.is_link)
+	local choice = ask(api, function(format) return tostring(cwd:join("archive." .. format)) end, alone(api, selected))
 	if not choice then return end
 	local result, err = working(api, "CREATE", { op = "create", sources = sources, destination = choice.destination,
 		format = choice.format, password = choice.password, options = choice.options })
@@ -406,6 +411,8 @@ function A:quick(api)
 	if not sources then return end
 	local folder = #selected == 1 and selected[1].parent or cwd
 	local format = api.setting("last_format") or "zip"
+	-- A format that holds one file gives way to its tar when the selection is more.
+	if ({ gz = true, bz2 = true, xz = true, zst = true })[format] and not alone(api, selected) then format = "tar." .. format end
 	local options = self:compression(api.setting("compression:" .. format) or "5")
 	local base = #selected == 1 and selected[1].name or "archive"
 	for attempt = 0, 99 do
