@@ -609,7 +609,7 @@ function M:entry(job)
 			or "Automatic previews disabled. Cached previews remain until Lock or Quit.", level = "info", timeout = 5 }
 		return ya.emit("peek", { force = true })
 	end
-	if ({ menu=true, search=true, check=true, edit=true, add=true, rename=true, delete=true, replace=true, save=true, discard=true, create=true, quick=true, metadata=true, damaged=true, names=true })[action] then
+	if ({ menu=true, search=true, check=true, edit=true, add=true, rename=true, delete=true, replace=true, save=true, discard=true, create=true, quick=true, metadata=true, damaged=true, names=true, ["edit-member"]=true })[action] then
 		return require(".actions"):entry(api, action)
 	end
 	if action == "paste" or action == "paste-force" then
@@ -1263,6 +1263,7 @@ api.address, api.is_archive, api.announce = address, is_archive, announce
 api.invalidate, api.search_entries = invalidate, search_entries
 api.track_cache, api.forget, api.cache_dirs = track_cache, forget, cache_dirs
 api.materialize = function(url) return M:materialize(url) end
+api.extract = function(job) return M:extract(job) end
 api.seconds, api.stat_at, api.progress = seconds, stat_at, progress
 api.setting, api.helper, api.names = setting, helper, names
 

@@ -11,6 +11,7 @@ prepend_keymap = [
   { on = "<A-e>", run = "plugin zippity -- edit", desc = "Begin archive edit session" },
   { on = "<A-s>", run = "plugin zippity -- save", desc = "Save archive changes" },
   { on = "<A-d>", run = "plugin zippity -- discard", desc = "Discard archive changes" },
+  { on = "<A-v>", run = "plugin zippity -- edit-member", desc = "Edit archive member in $EDITOR" },
   { on = "<A-n>", run = "plugin zippity -- create", desc = "Create archive from selection" },
   { on = "<A-z>", run = "plugin zippity -- quick", desc = "Quick compress with the last settings" },
   { on = "<A-x>", run = "plugin zippity -- extract", desc = "Extract whole archives beside them" },
