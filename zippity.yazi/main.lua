@@ -292,6 +292,20 @@ local setting = ya.sync(function(state, key, value, write)
 	return state.settings[key]
 end)
 
+-- The encoding of member names that are not UTF-8: the one chosen for `archive`, else the
+-- one setup() names. With `write` it stores `label` for the archive; "" is none at all.
+local names = ya.sync(function(state, archive, label, write)
+	state.names = state.names or {}
+	if write then
+		local record = (state.archives or {})[archive]
+		state.names[archive] = label
+		if record then state.names[record.source.archive] = label end
+	end
+	local chosen = state.names[archive]
+	if chosen == nil then chosen = (state.options or {}).names end
+	return chosen ~= "" and chosen or nil
+end)
+
 local configure = ya.sync(function(state, opts)
 	local function positive(name)
 		local value = opts[name]
@@ -303,7 +317,9 @@ local configure = ya.sync(function(state, opts)
 	local limit, seconds = positive("preview_limit"), positive("listing_timeout")
 	-- The helper takes a day at most.
 	if seconds and seconds > 86400 then error("zippity: listing_timeout must be at most 86400") end
-	state.options = { preview_limit = limit and math.floor(limit * 1024 * 1024), listing_timeout = seconds and math.ceil(seconds) }
+	if opts.names ~= nil and type(opts.names) ~= "string" then error("zippity: names must be an encoding label") end
+	state.options = { preview_limit = limit and math.floor(limit * 1024 * 1024), listing_timeout = seconds and math.ceil(seconds),
+		names = opts.names }
 	state.persist = true
 	ps.sub_remote("@zippity", function(saved)
 		if type(saved) == "table" then state.settings = saved end
@@ -373,6 +389,7 @@ local function helper()
 end
 
 local function spawn(request)
+	if request.archive and request.names == nil then request.names = names(request.archive) end
 	local encoded, err = ya.json_encode(request)
 	if not encoded then
 		return nil, failure("request", tostring(err))
@@ -571,9 +588,9 @@ local function prompt(archive, member)
 	return true
 end
 
--- Optional, from init.lua: `preview_limit` in MiB and `listing_timeout` in seconds. Calling
--- it also keeps the settings chosen in the archive actions menu and the creation dialog
--- across restarts.
+-- Optional, from init.lua: `preview_limit` in MiB, `listing_timeout` in seconds, and
+-- `names`, the encoding of member names that are not UTF-8. Calling it also keeps the
+-- settings chosen in the archive actions menu and the creation dialog across restarts.
 function M:setup(opts) configure(opts or {}) end
 
 function M:entry(job)
@@ -587,7 +604,7 @@ function M:entry(job)
 			or "Automatic previews disabled. Cached previews remain until Lock or Quit.", level = "info", timeout = 5 }
 		return ya.emit("peek", { force = true })
 	end
-	if ({ menu=true, search=true, check=true, edit=true, add=true, rename=true, delete=true, replace=true, save=true, discard=true, create=true, quick=true, metadata=true, damaged=true })[action] then
+	if ({ menu=true, search=true, check=true, edit=true, add=true, rename=true, delete=true, replace=true, save=true, discard=true, create=true, quick=true, metadata=true, damaged=true, names=true })[action] then
 		return require(".actions"):entry(api, action)
 	end
 	if action == "paste" or action == "paste-force" then
@@ -1242,6 +1259,6 @@ api.invalidate, api.search_entries = invalidate, search_entries
 api.track_cache, api.forget, api.cache_dirs = track_cache, forget, cache_dirs
 api.materialize = function(url) return M:materialize(url) end
 api.seconds, api.stat_at, api.progress = seconds, stat_at, progress
-api.setting, api.helper = setting, helper
+api.setting, api.helper, api.names = setting, helper, names
 
 return M

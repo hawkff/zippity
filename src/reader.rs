@@ -40,6 +40,8 @@ struct Start {
     archive: PathBuf,
     revision: String,
     password: Option<String>,
+    /// The encoding of member names that are not UTF-8.
+    names: Option<String>,
 }
 
 struct Stream {
@@ -269,6 +271,9 @@ pub fn serve() -> Result<()> {
     }
     let start: Start = serde_json::from_str(&line)
         .map_err(|_| Error::new("request", "Invalid reader initialization"))?;
+    if let Some(label) = &start.names {
+        crate::names::choose(label)?;
+    }
     let index = engine::list(&start.archive, start.password.as_deref())?;
     if index.source.revision != start.revision {
         return Err(Error::new("changed", "Archive changed"));

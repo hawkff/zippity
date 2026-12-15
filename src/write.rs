@@ -1293,7 +1293,9 @@ fn rename(
         let mut command = base_command(format, "rn");
         command.arg("--").arg(working);
         for (old, new) in &pairs[range] {
-            command.arg(old).arg(new);
+            command
+                .arg(crate::names::argument(old))
+                .arg(crate::names::argument(new));
         }
         run(command, password)?;
     }
@@ -1324,10 +1326,8 @@ fn delete(working: &Path, format: Format, names: &[&str], password: Option<&str>
         if format == Format::Rar {
             command.arg("--").arg(working).args(names);
         } else {
-            command
-                .args(names.iter().map(|name| format!("-i!{name}")))
-                .arg("--")
-                .arg(working);
+            let named = |name: &&str| crate::names::argument(&format!("-i!{name}"));
+            command.args(names.iter().map(named)).arg("--").arg(working);
         }
         run(command, password)?;
     }
