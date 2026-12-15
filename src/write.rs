@@ -976,7 +976,7 @@ pub fn create(
     format: Format,
     settings: &Options,
     password: Option<&str>,
-    skip_finder_files: bool,
+    staged: Option<&Path>,
 ) -> Result<PathBuf> {
     let parent = preflight(destination, format, settings, password)?;
     for input in sources {
@@ -992,7 +992,7 @@ pub fn create(
             ));
         }
     }
-    let changes = stage(sources, "", skip_finder_files)?;
+    let changes = stage(sources, "", staged.is_none())?;
     if changes.is_empty() {
         return Err(Error::new("request", "Select at least one archive input"));
     }
@@ -1025,8 +1025,21 @@ pub fn create(
         }
     }
     let temporary = private_directory(&parent)?;
-    let (_staging, inputs) = input_staging(temporary.path())?;
-    let (_directories, mut names) = prepare_inputs(changes.iter(), &inputs)?;
+    let (_staging, _directories, inputs, mut names);
+    if let Some(copies) = staged {
+        // Save As already has private, verified copies, including Finder companions.
+        inputs = copies.to_owned();
+        names = changes
+            .iter()
+            .map(|change| match change {
+                Change::Put { path, .. } => path.clone(),
+                _ => unreachable!("staging only puts"),
+            })
+            .collect();
+    } else {
+        (_staging, inputs) = input_staging(temporary.path())?;
+        (_directories, names) = prepare_inputs(changes.iter(), &inputs)?;
+    }
     // A single compressed file has no room for the Finder metadata of its one member.
     if format.single_file() {
         names.truncate(1);
@@ -1067,22 +1080,6 @@ pub fn create(
         .iter()
         .map(validate_input)
         .collect::<Result<Vec<_>>>()?;
-    // A link that leaves the selection is stored, and listed as hidden like any such link.
-    let hidden = listing::contain_links(&mut inputs);
-    // Finder metadata among the inputs, as Save As stages it, is left out of listings too.
-    listing::split_mac_metadata(&mut inputs);
-    let expected: BTreeMap<_, _> = inputs
-        .iter()
-        .map(|entry| {
-            let encrypted = password.is_some() && encrypts(format, entry.size);
-            (entry.path.clone(), shape(entry, encrypted))
-        })
-        .collect();
-    let actual: BTreeMap<_, _> = index
-        .entries
-        .iter()
-        .map(|entry| (entry.path.clone(), shape(entry, entry.encrypted)))
-        .collect();
     // A single compressed file lists its member under a name of its own, so the size
     // decides. gzip stores it in 32 bits. bzip2 and zstd listings give none, so their
     // decompressed bytes are counted. A compressed file that holds a tar lists the tar's
@@ -1112,6 +1109,22 @@ pub fn create(
                 _ => false,
             }
     } else {
+        // A link that leaves the selection is stored, and listed as hidden like any such link.
+        let hidden = listing::contain_links(&mut inputs);
+        // Finder metadata among the inputs, as Save As stages it, is left out of listings too.
+        listing::split_mac_metadata(&mut inputs);
+        let expected: BTreeMap<_, _> = inputs
+            .iter()
+            .map(|entry| {
+                let encrypted = password.is_some() && encrypts(format, entry.size);
+                (entry.path.clone(), shape(entry, encrypted))
+            })
+            .collect();
+        let actual: BTreeMap<_, _> = index
+            .entries
+            .iter()
+            .map(|entry| (entry.path.clone(), shape(entry, entry.encrypted)))
+            .collect();
         actual == expected && index.hidden == hidden
     };
     if !same {
@@ -1150,8 +1163,6 @@ pub fn create(
 /// Writes every member of `archive` into a new archive at `destination`, as `create` does
 /// for local inputs. Members are first copied out, verified and with their metadata, into
 /// private staging, so the new format, compression, and password apply to all of them.
-// shortcut: create stages the copies a second time; feed staging to add_staged if large
-// conversions get slow.
 pub fn convert(
     archive: &Path,
     revision: &str,
@@ -1208,10 +1219,10 @@ pub fn convert(
         preserve_metadata: true,
         keep_damaged: false,
         finder: false,
-        cache: None,
     };
+    index.source.unchanged()?;
     let report = engine::copy_many(
-        archive,
+        &index,
         revision,
         password,
         &files,
@@ -1219,6 +1230,12 @@ pub fn convert(
         flags,
         Some(copies.as_path()),
     )?;
+    if !report.skipped.is_empty() {
+        return Err(Error::new(
+            "unsupported",
+            "Cannot save a copy that would omit symbolic links",
+        ));
+    }
     if !report.damaged.is_empty() || !report.lost.is_empty() {
         return Err(Error::new(
             "damaged",
@@ -1242,7 +1259,14 @@ pub fn convert(
     let sources = fs::read_dir(&copies)?
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<std::io::Result<Vec<_>>>()?;
-    create(&sources, destination, format, settings, new_password, false)
+    create(
+        &sources,
+        destination,
+        format,
+        settings,
+        new_password,
+        Some(&copies),
+    )
 }
 
 /// The stored Finder metadata entries in `index` that describe `path`, or with `below`
@@ -1383,11 +1407,13 @@ pub fn apply(
         return Ok(index);
     }
     let expected = plan(&index, changes)?;
-    let encrypted_headers = match engine::list(&index.source.archive, None) {
-        Ok(_) => false,
-        Err(err) if err.kind == "password" => true,
-        Err(err) => return Err(err),
-    };
+    // A listing that succeeded without a password already proves the headers are plain.
+    let encrypted_headers = password.is_some()
+        && match engine::list(&index.source.archive, None) {
+            Ok(_) => false,
+            Err(err) if err.kind == "password" => true,
+            Err(err) => return Err(err),
+        };
     if format == Format::Rar {
         for change in changes {
             let paths: Vec<&str> = match change {

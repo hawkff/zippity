@@ -62,6 +62,7 @@ Command = setmetatable({ PIPED = 1, NULL = 2 }, {
 					listings = listings + 1
 					return { status = { success = true }, stdout = "notes.txt\t0\t5\t\t\t\n", stderr = "" }
 				end
+				if self.request.op == "cache" then return { status = { success = true }, stdout = { path = "/editor" } } end
 				assert(self.request.op == "clean_cache")
 				local root = self.request.directory
 				attempts[#attempts + 1] = root
@@ -146,6 +147,20 @@ assert(not cached[targets[1]] and cached[targets[2]], "Keep only the published m
 state.archives[archive].entries["backup.old copy.arc"] = { size = 1 }
 plugin.extract = function(_, job) targets[#targets + 1] = job.to; cached[job.to] = { len = 1 }; return 1 end
 assert(plugin:materialize(member("backup.old copy.arc"), true) and targets[#targets]:match("/member%-%d+%.arc$"), targets[#targets])
+-- Even without a preview, the editor's private copy needs cleanup on Yazi's own quit.
+local bye, removed
+ps = { sub = function(kind, callback) assert(kind == "bye"); bye = callback end }
+state.drafts = { [archive] = { revision = "fixture", changes = {} } }
+cx.active.current.hovered = { url = member("notes.txt"), cha = {} }
+plugin.extract = function() return nil, "Stop before opening the editor" end
+plugin:entry { args = { "edit-member" } }
+local execute = os.execute
+ya.quote = function(path) return path end
+os.execute = function(command) removed = command end
+bye()
+os.execute = execute
+assert(removed == "zippity --clean-cache /editor")
+cx.active.current.hovered = nil
 plugin.extract = extract
 cx.active.current.cwd = Url("/files")
 
