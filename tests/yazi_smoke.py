@@ -11,6 +11,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -472,6 +473,19 @@ def run():
             wait(lambda: (data / "additional.txt.7z").exists(), "Quick compress did not reuse the format", timeout=30)
             listing = subprocess.run(["7zz", "l", "-slt", str(data / "additional.txt.7z")], capture_output=True, text=True, check=True).stdout
             assert "Method = PPMD" in listing, listing
+            # tar formats ask for a level and nothing else.
+            keys("F5")
+            wait(lambda: " additional.txt " in screen().splitlines()[-1], "Creation input was not hovered")
+            keys("M-n")
+            wait(lambda: "requires separately" in screen(), "Archive format picker is missing")
+            keys("g")
+            wait(lambda: "New archive path" in screen(), "Archive destination prompt is missing")
+            keys("Enter")
+            wait(lambda: "Compression level" in screen(), "Compression prompt is missing")
+            keys("Enter")
+            wait(lambda: (data / "archive.tar.gz").exists(), "tar.gz creation failed")
+            with tarfile.open(data / "archive.tar.gz") as made:
+                assert made.extractfile("additional.txt").read() == b"Added through Yazi.\n"
 
             baseline_caches = len(caches())
             keys("F7")
