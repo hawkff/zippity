@@ -1,4 +1,12 @@
 local A = {}
+-- Encodings for member names that are not UTF-8: key, description, and label.
+local ENCODINGS = {
+	{ "j", "Japanese, Shift-JIS", "shift_jis" }, { "c", "Chinese simplified, GBK", "gbk" },
+	{ "t", "Chinese traditional, Big5", "big5" }, { "k", "Korean, EUC-KR", "euc-kr" },
+	{ "r", "Cyrillic, CP866", "ibm866" }, { "w", "Cyrillic, Windows-1251", "windows-1251" },
+	{ "l", "Western, Windows-1252", "windows-1252" }, { "d", "DOS, CP437", "cp437" },
+	{ "n", "None: show the names as stored", "" },
+}
 -- Archives whose members an edit session can change.
 local EDITABLE = { zip = true, ["7z"] = true, rar = true, tar = true, ["tar.gz"] = true, ["tar.bz2"] = true, ["tar.xz"] = true, ["tar.zst"] = true }
 
@@ -187,7 +195,8 @@ function A:reader(api, item, offset, length)
 		-- Nothing reads the reader's stderr here, so it must not fill a pipe and block.
 		local child, err = api.helper():arg("--serve"):stdin(Command.PIPED):stdout(Command.PIPED):stderr(Command.NULL):spawn()
 		if not child then return nil, fail(tostring(err)) end
-		local encoded = ya.json_encode { archive = item.record.source.archive, revision = item.record.source.revision, password = api.password(item.archive) }
+		local encoded = ya.json_encode { archive = item.record.source.archive, revision = item.record.source.revision,
+			password = api.password(item.archive), names = api.names(item.archive) }
 		local ok, write_err = child:write_all(encoded .. "\n")
 		if ok then ok, write_err = child:flush() end
 		if not ok then child:start_kill(); return nil, fail(tostring(write_err)) end
@@ -206,6 +215,29 @@ function A:reader(api, item, offset, length)
 	return api.rpc({ op = "read_service", socket = current.socket, member = item.entry.origin or item.member,
 		revision = item.record.source.revision, offset = offset, length = length,
 		password = api.password(item.archive, item.entry.origin or item.member) }, true)
+end
+
+-- Chooses the encoding in which the archive's old member names are read. The listing and
+-- the reader hold the names as they were read, so both start over.
+function A:names(api, archive)
+	if state_get("drafts", archive) then return api.notify(fail("Save or discard the edit session first")) end
+	local cands = {}
+	for i, encoding in ipairs(ENCODINGS) do cands[i] = { on = encoding[1], desc = encoding[2] } end
+	local choice = ya.which { cands = cands }
+	if not choice then return end
+	api.names(archive, ENCODINGS[choice][3], true)
+	-- The reader ends once its folder is gone.
+	local reader = state_get("readers", archive)
+	if reader then
+		api.rpc { op = "clean_cache", directory = reader.root }
+		api.cache_dirs(reader.root)
+		state_set("readers", archive)
+	end
+	api.invalidate(archive)
+	-- A folder inside the archive may have another name now.
+	local _, _, cwd = api.context()
+	if api.is_archive(cwd) then ya.emit("cd", { Url("zippity://archive/" .. archive) }) end
+	ya.emit("refresh", {})
 end
 
 function A:edit(api, archive)
@@ -466,11 +498,13 @@ function A:entry(api, action)
 			{ on = "p", desc = "Replace hovered member with yanked file" }, { on = "s", desc = "Save pending changes" },
 			{ on = "x", desc = "Discard pending changes" }, { on = "m", desc = "Toggle extraction metadata preservation" },
 			{ on = "k", desc = "Toggle partial copies of damaged members" }, { on = "c", desc = "Save as a new archive" },
+			{ on = "n", desc = "Choose the encoding of old member names" },
 		} }
 		if not choice then return end
-		action = ({ "search", "check", "edit", "add", "rename", "delete", "replace", "save", "discard", "metadata", "damaged", "save_as" })[choice]
+		action = ({ "search", "check", "edit", "add", "rename", "delete", "replace", "save", "discard", "metadata", "damaged", "save_as", "names" })[choice]
 	end
 	if action == "save_as" then return self:save_as(api, archive) end
+	if action == "names" then return self:names(api, archive) end
 	if action == "search" then return self:search(api, archive) end
 	if action == "edit" then return self:edit(api, archive) end
 	if action == "save" then return self:save(api, archive) end

@@ -47,9 +47,8 @@ pub fn list(archive: &Path, password: Option<&str>) -> Result<Index> {
             false,
         )?;
     }
-    let text = std::str::from_utf8(&output)
-        .map_err(|_| Error::new("unsupported", "7zz listing is not valid UTF-8"))?;
-    let text = without_password_prompt(text);
+    let text = crate::names::printed(&output);
+    let text = without_password_prompt(&text);
     // A single-stream format names its one member after the archive, as 7-Zip does.
     let name = source
         .archive
@@ -107,8 +106,8 @@ fn link_targets(source: &Source, entries: &mut [Entry], password: Option<&str>) 
     let members: Vec<&Entry> = unread.iter().map(|&i| &entries[i]).collect();
     let targets = small_data(source, &members, password, 64 * 1024 * 1024);
     for (i, target) in unread.into_iter().zip(targets) {
-        if let Some(target) = target.and_then(|target| String::from_utf8(target).ok()) {
-            entries[i].link = Some(target);
+        if let Some(target) = target {
+            entries[i].link = Some(crate::names::target(&target));
         }
     }
 }
@@ -188,12 +187,14 @@ struct EntryDef {
 #[derive(Deserialize)]
 struct KeptEntry(#[serde(with = "EntryDef")] Entry);
 
-/// A listing kept in a private member cache, for the archive revision it describes.
+/// A listing kept in a private member cache, for the archive revision it describes and
+/// the encoding its old names were read in.
 #[derive(Deserialize)]
 struct Kept {
     version: u32,
     archive: PathBuf,
     revision: String,
+    names: Option<String>,
     hidden: usize,
     entries: Vec<KeptEntry>,
     metadata: Vec<KeptEntry>,
@@ -205,6 +206,7 @@ struct KeptOut<'a> {
     version: u32,
     archive: &'a Path,
     revision: &'a str,
+    names: Option<&'a str>,
     hidden: usize,
     entries: Vec<KeptRef<'a>>,
     metadata: Vec<KeptRef<'a>>,
@@ -220,7 +222,7 @@ fn kept_entry<S: serde::Serializer>(
     EntryDef::serialize(entry, serializer)
 }
 
-const KEPT_VERSION: u32 = 2;
+const KEPT_VERSION: u32 = 3;
 
 /// `list`, reusing the listing kept in the private member cache `cache` while the archive's
 /// revision stays the same. The revision covers each volume's inode, size, and change time,
@@ -240,6 +242,7 @@ pub fn list_cached(archive: &Path, password: Option<&str>, cache: Option<&Path>)
             kept.version == KEPT_VERSION
                 && kept.archive == source.archive
                 && kept.revision == source.revision
+                && kept.names.as_deref() == crate::names::label()
         });
     if let Some(kept) = kept {
         let unwrap = |entries: Vec<KeptEntry>| entries.into_iter().map(|entry| entry.0).collect();
@@ -262,6 +265,7 @@ fn keep(index: &Index, cache: &Path, path: &Path) -> Result<()> {
         version: KEPT_VERSION,
         archive: &index.source.archive,
         revision: &index.source.revision,
+        names: crate::names::label(),
         hidden: index.hidden,
         entries: index.entries.iter().map(KeptRef).collect(),
         metadata: index.metadata.iter().map(KeptRef).collect(),
@@ -1484,7 +1488,7 @@ pub fn commands(source: &Source, operation: Operation<'_>) -> Vec<Command> {
                     members
                         .iter()
                         .filter(|member| !member.is_empty())
-                        .map(|member| format!("-i!{member}")),
+                        .map(|member| crate::names::argument(&format!("-i!{member}"))),
                 );
         }
         Operation::Test => {

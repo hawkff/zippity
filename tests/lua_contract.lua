@@ -1,7 +1,7 @@
 local state = {}
 local events, notifications, attempts, previews = {}, {}, {}, {}
 local listings, listing_waits, on_listing_wait = 0, 0, nil
-local copy_lines, on_copy_line, environment = {}, nil, {}
+local copy_lines, on_copy_line, environment, last_request = {}, nil, {}, nil
 ya = {
 	sync = function(fn) return function(...) return fn(state, ...) end end,
 	drop = function() end,
@@ -36,7 +36,7 @@ Command = setmetatable({ PIPED = 1, NULL = 2 }, {
 		function command:env(key, value) environment[key] = value; return self end
 		function command:spawn()
 			local child = {}
-			function child:write_all(value) self.request = value; return true end
+			function child:write_all(value) self.request, last_request = value, value; return true end
 			function child:flush() self.flushed = true; return true end
 			function child:take_stdin() assert(self.flushed); return {} end
 			-- A listing prints its head line once the helper finishes.
@@ -192,6 +192,20 @@ actions:entry({
 	rpc = function(request) quick = request; return { path = "/files/archive.tar.gz" } end,
 }, "quick")
 assert(quick.op == "create" and quick.format == "tar.gz", quick.format)
+-- The menu's encoding choice is stored for the archive, whose listing then starts over.
+local chosen, relisted, cleaned
+ya.which = function() return 1 end
+state.readers = { [archive] = { root = "/reader" } }
+actions:entry({
+	context = function() return Url(archive), false, Url("/files") end,
+	is_archive = function() return false end,
+	names = function(path, label, write) chosen = { path, label, write } end,
+	invalidate = function() relisted = true end,
+	rpc = function(request) cleaned = request.directory end,
+	cache_dirs = function() end,
+}, "names")
+assert(chosen[1] == archive and chosen[2] == "shift_jis" and chosen[3] and relisted)
+assert(cleaned == "/reader" and not state.readers[archive], "The reader that holds the old names ends")
 for name, stem in pairs {
 	["photos.zip"] = "photos", ["backup.tar.gz"] = "backup", ["logs.TAR.Z"] = "logs", ["disk.7z.001"] = "disk",
 	["my.backup.part1.rar"] = "my.backup", ["my.backup.z01"] = "my.backup", [".hidden.zip"] = ".hidden", ["README"] = "README",
@@ -353,4 +367,12 @@ state, listings, now, listing_waits = { loading = {} }, 0, 100, 1
 on_listing_wait = function() state.loading[lapsed] = { generation = 999, expires = now + 1 } end
 assert(leased:File { url = lapsed_url } and listings == 2 and not state.loading[lapsed],
 	"A superseded loader drops its listing")
+-- A request names the encoding chosen for the archive's old member names, also when the
+-- archive was opened under another path than its own.
+state, now, listing_waits = { loading = {}, names = { [lapsed] = "big5" } }, 100, 0
+assert(leased:File { url = lapsed_url } and last_request.op == "list" and last_request.names == "big5")
+local opened = "/files/link-to-lapsed.zip"
+state, now = { loading = {}, names = { [opened] = "gbk" } }, 100
+assert(leased:File { url = { path = opened .. "/notes.txt", base = { path = opened }, spec = lapsed_url.spec } })
+assert(state.names[lapsed] == "gbk", "The choice follows the archive to its own path")
 print("Lua preview toggling, safety guards, read-only, cleanup, and provider contracts passed")

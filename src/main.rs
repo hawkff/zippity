@@ -7,6 +7,7 @@ mod error;
 mod finder;
 mod input;
 mod listing;
+mod names;
 mod process;
 mod reader;
 mod source;
@@ -285,6 +286,14 @@ fn execute() -> Result<()> {
             for destination in &destinations {
                 source.check_destination(std::path::Path::new(destination))?;
             }
+        }
+    }
+    // Any request may name the encoding of member names that are not UTF-8.
+    if let Some(label) = value.as_object_mut().and_then(|o| o.remove("names")) {
+        let label: Option<String> = serde_json::from_value(label)
+            .map_err(|_| Error::new("request", "Invalid name encoding"))?;
+        if let Some(label) = label {
+            names::choose(&label)?;
         }
     }
     let request: Request =

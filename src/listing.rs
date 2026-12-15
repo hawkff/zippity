@@ -292,6 +292,10 @@ fn entry(fields: &Fields, unnamed: &str) -> Result<Parsed> {
         None if !directory => (unnamed, ""),
         None => return Ok(Parsed::Hidden(true)),
     };
+    // A name in an older encoding is shown as the chosen encoding reads it. 7zz still
+    // finds the member under the name it printed.
+    let decoded = crate::names::decode(path);
+    let path = decoded.as_deref().unwrap_or(path);
     let unix_mode = fields
         .get("Mode")
         .copied()
@@ -352,11 +356,8 @@ fn entry(fields: &Fields, unnamed: &str) -> Result<Parsed> {
         group: fields.get("Block").and_then(|value| value.parse().ok()),
         mode: unix_mode.and_then(parse_mode),
         link: symlink.then(|| {
-            fields
-                .get("Symbolic Link")
-                .copied()
-                .unwrap_or_default()
-                .to_owned()
+            let target = fields.get("Symbolic Link").copied().unwrap_or_default();
+            crate::names::decode(target).unwrap_or_else(|| target.to_owned())
         }),
         finder: false,
         modified: fields.get("Modified").and_then(|value| {
