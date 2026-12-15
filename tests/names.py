@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Member names in encodings older than UTF-8 are shown as the chosen encoding reads them,
 and 7zz still finds the members under the names it printed."""
+import io
 import json
+import os
 from pathlib import Path
 import subprocess
+import tarfile
 import tempfile
 import zipfile
 
@@ -81,6 +84,34 @@ with tempfile.TemporaryDirectory() as temporary:
     assert {e['path'] for e in saved['entries'] if not e['directory']} == {'plain.txt', '残る.txt', '新しい.txt'}, saved['entries']
     kept = {(b'plain.txt', False), ('残る.txt'.encode('shift_jis'), False), ('新しい.txt'.encode(), True)}
     assert kept <= raw_names(japanese), raw_names(japanese)
+    # A replacement takes the place of the member stored under the old bytes of its name.
+    replacement = root / '残る.txt'
+    replacement.write_text('replaced')
+    replaced = call('apply', archive=str(japanese), revision=saved['source']['revision'], names='shift_jis',
+        changes=call('stage', sources=[str(replacement)]))
+    assert {e['path'] for e in replaced['entries']} == {e['path'] for e in saved['entries']}, replaced['entries']
+    call('copy', archive=str(japanese), revision=replaced['source']['revision'], member='残る.txt', names='shift_jis',
+        destination=str(root / 'replaced.txt'))
+    assert (root / 'replaced.txt').read_text() == 'replaced'
+    assert ('残る.txt'.encode('shift_jis'), False) not in raw_names(japanese), raw_names(japanese)
+
+    # A link's listed target is read in the encoding of the names, so the link still leads
+    # to its file.
+    old_tar = root / 'japanese.tar'
+    with tarfile.open(old_tar, 'w', format=tarfile.GNU_FORMAT, encoding='shift_jis') as archive:
+        target = tarfile.TarInfo('残る.txt')
+        target.size = 5
+        archive.addfile(target, io.BytesIO(b'stays'))
+        link = tarfile.TarInfo('近道')
+        link.type, link.linkname = tarfile.SYMTYPE, '残る.txt'
+        archive.addfile(link)
+    index = call('list', archive=str(old_tar), names='shift_jis')
+    assert {e['path']: e.get('link') for e in index['entries']} == {'残る.txt': None, '近道': '残る.txt'}, index['entries']
+    linked = root / 'linked'
+    linked.mkdir()
+    call('copy_many', archive=str(old_tar), revision=index['source']['revision'], names='shift_jis', root=str(linked),
+        files=[{'member': name, 'destination': str(linked / name)} for name in ('残る.txt', '近道')])
+    assert os.readlink(linked / '近道') == '残る.txt' and (linked / '近道').read_text() == 'stays'
 
     # Each encoding reads its own bytes, and a label nothing knows is refused.
     for label, encoding, name in (('gbk', 'gbk', '中文/测试.txt'), ('big5', 'big5', '中文/測試.txt'), ('euc-kr', 'euc-kr', '한국어.txt'),

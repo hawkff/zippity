@@ -77,6 +77,12 @@ pub fn argument(name: &str) -> OsString {
     name.into()
 }
 
+/// A link's target as its member stores it, read like a name.
+pub fn target(stored: &[u8]) -> String {
+    let text = printed(stored);
+    decode(&text).unwrap_or_else(|| text.into_owned())
+}
+
 /// `name` as the chosen encoding reads its bytes, if 7zz could not read them all as UTF-8
 /// and the encoding can.
 pub fn decode(name: &str) -> Option<String> {

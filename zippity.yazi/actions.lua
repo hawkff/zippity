@@ -226,7 +226,13 @@ function A:names(api, archive)
 	local choice = ya.which { cands = cands }
 	if not choice then return end
 	api.names(archive, ENCODINGS[choice][3], true)
-	state_set("readers", archive)
+	-- The reader ends once its folder is gone.
+	local reader = state_get("readers", archive)
+	if reader then
+		api.rpc { op = "clean_cache", directory = reader.root }
+		api.cache_dirs(reader.root)
+		state_set("readers", archive)
+	end
 	api.invalidate(archive)
 	-- A folder inside the archive may have another name now.
 	local _, _, cwd = api.context()

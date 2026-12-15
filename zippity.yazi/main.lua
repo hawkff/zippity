@@ -174,6 +174,9 @@ local store = ya.sync(function(state, archive, generation, head, body, stamps, d
 	state.archives[record.source.archive] = record
 	state.passwords = state.passwords or {}
 	state.passwords[record.source.archive] = state.passwords[archive] or state.passwords[record.source.archive]
+	-- A choice made under the path the user opened also holds under the archive's own path.
+	state.names = state.names or {}
+	if state.names[archive] ~= nil then state.names[record.source.archive] = state.names[archive] end
 	return true
 end)
 
@@ -300,6 +303,8 @@ local names = ya.sync(function(state, archive, label, write)
 		local record = (state.archives or {})[archive]
 		state.names[archive] = label
 		if record then state.names[record.source.archive] = label end
+		-- A listing still under way was read the old way, so it loses its claim to be stored.
+		if state.loading then state.loading[archive] = nil end
 	end
 	local chosen = state.names[archive]
 	if chosen == nil then chosen = (state.options or {}).names end

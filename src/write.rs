@@ -1451,10 +1451,10 @@ pub fn apply(
     };
     let write_password = if encrypted { password } else { None };
     let mut finder_seen = !index.metadata.is_empty();
-    let prefixed = index
+    let respelled = index
         .entries
         .iter()
-        .any(|entry| entry.original_path.starts_with("./"));
+        .any(|entry| entry.original_path != entry.path);
     // Consecutive additions share one backend pass, and so do consecutive deletions.
     for batch in changes.chunk_by(|a, b| {
         std::mem::discriminant(a) == std::mem::discriminant(b)
@@ -1470,7 +1470,7 @@ pub fn apply(
                     (path, change)
                 })
                 .collect();
-            if finder_seen || prefixed {
+            if finder_seen || respelled {
                 let current = engine::list(&working, password)?;
                 // A replaced member's Finder metadata goes with its old data.
                 let stale: Vec<&str> = inputs
@@ -1480,13 +1480,22 @@ pub fn apply(
                     .map(|entry| entry.original_path.as_str())
                     .collect();
                 delete(&working, format, &stale, password)?;
-                // 7zz would add a member beside one stored under its name with a leading
-                // `./`, so that one first gets the plain name, and the addition replaces it.
-                let stored = inputs
+                // 7zz would add a member beside one stored under another spelling of its
+                // name: with a leading `./`, or in the bytes of an older encoding. Such a
+                // file goes first, and such a folder first gets its plain name, which works
+                // for the `./` alone.
+                let (folders, files): (Vec<&Entry>, Vec<&Entry>) = inputs
                     .keys()
                     .filter_map(|path| engine::lookup(&current, path.as_str()))
-                    .map(|entry| entry.original_path.as_str());
-                rename(&working, format, &dotted(stored), password)?;
+                    .filter(|entry| entry.original_path != entry.path)
+                    .partition(|entry| entry.directory);
+                let files: Vec<&str> = files
+                    .iter()
+                    .map(|entry| entry.original_path.as_str())
+                    .collect();
+                delete(&working, format, &files, password)?;
+                let folders = folders.iter().map(|entry| entry.original_path.as_str());
+                rename(&working, format, &dotted(folders), password)?;
             }
             let (_staging, staged) = input_staging(temporary.path())?;
             let (_directories, names) = prepare_inputs(inputs.into_values(), &staged)?;

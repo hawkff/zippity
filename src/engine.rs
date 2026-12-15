@@ -106,8 +106,8 @@ fn link_targets(source: &Source, entries: &mut [Entry], password: Option<&str>) 
     let members: Vec<&Entry> = unread.iter().map(|&i| &entries[i]).collect();
     let targets = small_data(source, &members, password, 64 * 1024 * 1024);
     for (i, target) in unread.into_iter().zip(targets) {
-        if let Some(target) = target.and_then(|target| String::from_utf8(target).ok()) {
-            entries[i].link = Some(target);
+        if let Some(target) = target {
+            entries[i].link = Some(crate::names::target(&target));
         }
     }
 }

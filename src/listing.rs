@@ -356,11 +356,8 @@ fn entry(fields: &Fields, unnamed: &str) -> Result<Parsed> {
         group: fields.get("Block").and_then(|value| value.parse().ok()),
         mode: unix_mode.and_then(parse_mode),
         link: symlink.then(|| {
-            fields
-                .get("Symbolic Link")
-                .copied()
-                .unwrap_or_default()
-                .to_owned()
+            let target = fields.get("Symbolic Link").copied().unwrap_or_default();
+            crate::names::decode(target).unwrap_or_else(|| target.to_owned())
         }),
         finder: false,
         modified: fields.get("Modified").and_then(|value| {
