@@ -10,6 +10,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 
 REPO = Path(__file__).resolve().parents[1]
 BINARY = REPO / 'target/debug/zippity'
@@ -30,15 +31,50 @@ def run(*command, cwd=None):
     subprocess.run(command, cwd=cwd, check=True, capture_output=True, env=ENV)
 
 
+def crc16(data):
+    crc = 0
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0xA001 if crc & 1 else crc >> 1
+    return crc
+
+
+def arc(items):
+    """An ARC archive with stored members: {name: text}."""
+    out = b''
+    for name, text in items.items():
+        data = text.encode()
+        sizes = struct.pack('<IHHHI', len(data), 0x5821, 0x6000, crc16(data), len(data))
+        out += b'\x1a\x02' + name.encode().ljust(13, b'\0') + sizes + data
+    return out + b'\x1a\x00'
+
+
+def zoo(items):
+    """A Zoo archive with stored members: {name: text}."""
+    tag = 0xFDC4A7DC
+    def entry(following, offset, data, name):
+        sizes = struct.pack('<iiHHHii', following, offset, 0x5821, 0x6000, crc16(data), len(data), len(data))
+        return struct.pack('<IBB', tag, 1, 0) + sizes + struct.pack('<BBBBiH', 1, 0, 0, 0, 0, 0) + name.ljust(13, b'\0')
+    out = b'ZOO 2.10 Archive.\x1a'.ljust(20, b'\0') + struct.pack('<IiiBB', tag, 34, -34, 2, 0)
+    for name, text in items.items():
+        data, start = text.encode(), len(out) + 51
+        out += entry(start + len(data), start, data, name.encode()) + data
+    return out + entry(0, 0, b'', b'')
+
+
+def alz(items):
+    """An ALZip archive with stored members: {name: text}."""
+    out = b'ALZ\x01\x0a\0\0\0'
+    for name, text in items.items():
+        data, raw = text.encode(), name.encode()
+        out += b'BLZ\x01' + struct.pack('<HBIBB', len(raw), 0x20, 0x58216000, 0x10, 0)
+        out += struct.pack('<BBIBB', 0, 0, zlib.crc32(data), len(data), len(data)) + raw + data
+    return out + b'CLZ\x01' + bytes(12) + b'CLZ\x02'
+
+
 def stuffit(items):
     """A classic StuffIt archive with stored data forks; a folder is (name, [items])."""
-    def crc16(data):
-        crc = 0
-        for byte in data:
-            crc ^= byte
-            for _ in range(8):
-                crc = (crc >> 1) ^ 0xA001 if crc & 1 else crc >> 1
-        return crc
     def entry(name, data=b'', method=0):
         header = bytearray(112)
         header[0] = header[1] = method
@@ -303,6 +339,21 @@ with tempfile.TemporaryDirectory() as temporary:
         damaged = bytearray(INNER_TEXT.encode())
         damaged[0] ^= 1
         assert sidecar.read_bytes() == bytes(damaged) and sidecar.stat().st_mode & 0o777 == 0o600
+
+    @fixture('sample.arc', ['lsar', 'unar'])
+    def _(archive):
+        archive.write_bytes(arc({'ROOT.TXT': ROOT_TEXT, 'INNER.TXT': INNER_TEXT}))
+        check(archive, {'ROOT.TXT': ROOT_TEXT, 'INNER.TXT': INNER_TEXT}, format='unar')
+
+    @fixture('sample.zoo', ['lsar', 'unar'])
+    def _(archive):
+        archive.write_bytes(zoo({'root.txt': ROOT_TEXT, 'inner.txt': INNER_TEXT}))
+        check(archive, {'root.txt': ROOT_TEXT, 'inner.txt': INNER_TEXT}, format='unar')
+
+    @fixture('sample.alz', ['lsar', 'unar'])
+    def _(archive):
+        archive.write_bytes(alz({'root.txt': ROOT_TEXT, 'inner.txt': INNER_TEXT}))
+        check(archive, {'root.txt': ROOT_TEXT, 'inner.txt': INNER_TEXT}, format='unar')
 
     # Content decides, not the name: a ZIP named .bin opens, and plain text does not.
     disguised = work / 'disguised.bin'

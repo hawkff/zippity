@@ -72,7 +72,8 @@ pub enum Format {
     /// system images. 7zz follows disk images down to the file system inside.
     #[serde(rename = "other")]
     Other,
-    /// StuffIt and Amiga LZX archives, which only a separately installed unar reads.
+    /// StuffIt, Amiga LZX, ACE, ALZip, ARC, and Zoo archives, which only a separately
+    /// installed unar reads.
     #[serde(rename = "unar")]
     Unar,
 }
@@ -372,13 +373,21 @@ fn detect(archive: &Path, volumes: bool) -> Result<Format> {
         Format::Iso
     } else if let Some(format) = recognized(magic, &tail(&mut file)?) {
         format
-    } else if name.ends_with(".sea") {
-        // A self-extracting StuffIt archive has no signature of its own; unar decides.
+    } else if name.ends_with(".sea") || (magic.first() == Some(&0x1a) && arc_name(&name)) {
+        // A self-extracting StuffIt archive has no signature of its own, and an ARC archive
+        // has only its first byte; unar decides.
         Format::Unar
     } else {
         return Err(not_archive());
     };
     Ok(format)
+}
+
+/// Whether `name` is an ARC archive's, or that of PAK, its later variant.
+fn arc_name(name: &str) -> bool {
+    [".arc", ".ark", ".pak"]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
 }
 
 /// Whether a compressed stream holds a tar. The name decides when it says either way;
@@ -485,6 +494,9 @@ fn recognized(head: &[u8], tail: &[u8]) -> Option<Format> {
         || at(0, b"StuffIt (c)1997-") // StuffIt 5
         || at(0, b"StuffIt!")
         || at(0, b"StuffIt?") // StuffIt X
+        || at(7, b"**ACE**")
+        || at(0, b"ALZ\x01") // ALZip
+        || at(20, b"\xdc\xa7\xc4\xfd") // Zoo
         || at(0, b"LZX")
     {
         return Some(Format::Unar);
@@ -712,9 +724,29 @@ mod tests {
         let mut stuffit = at(0, b"SIT!", 64);
         stuffit[10..14].copy_from_slice(b"rLau");
         assert_eq!(detect(stuffit).unwrap(), Format::Unar);
-        for signature in [&b"StuffIt (c)1997-"[..], b"StuffIt!", b"StuffIt?", b"LZX"] {
-            assert_eq!(detect(at(0, signature, 64)).unwrap(), Format::Unar);
+        for (offset, signature) in [
+            (0, &b"StuffIt (c)1997-"[..]),
+            (0, b"StuffIt!"),
+            (0, b"StuffIt?"),
+            (0, b"LZX"),
+            (7, b"**ACE**"),
+            (0, b"ALZ\x01"),
+            (20, b"\xdc\xa7\xc4\xfd"),
+        ] {
+            assert_eq!(
+                detect(at(offset, signature, 64)).unwrap(),
+                Format::Unar,
+                "{signature:?}"
+            );
         }
+        // ARC has one byte of signature, so its name must say so too.
+        let arc = dir.path().join("old.arc");
+        fs::write(&arc, b"\x1a\x02NOTES.TXT").unwrap();
+        assert_eq!(Source::open(&arc).unwrap().format, Format::Unar);
+        let nameless = detect(b"\x1a\x02NOTES.TXT".to_vec());
+        assert_eq!(nameless.unwrap_err().kind, "not_archive");
+        fs::write(&arc, b"plain text").unwrap();
+        assert_eq!(Source::open(&arc).unwrap_err().kind, "not_archive");
         for (offset, signature) in [
             (0, &b"MSCF\0\0\0\0"[..]),
             (2, b"-lh0-"),
