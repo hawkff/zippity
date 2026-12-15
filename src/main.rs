@@ -116,6 +116,15 @@ enum Request {
         revision: String,
         password: Option<String>,
     },
+    /// Sizes and counts of a member and the members below it, or of the whole archive.
+    Info {
+        archive: PathBuf,
+        revision: String,
+        password: Option<String>,
+        #[serde(default)]
+        member: String,
+        cache: Option<PathBuf>,
+    },
     Copy {
         archive: PathBuf,
         member: String,
@@ -438,6 +447,22 @@ fn execute() -> Result<()> {
             } else {
                 reply(&index, "Cannot write archive index")?;
             }
+        }
+        Request::Info {
+            archive,
+            revision,
+            password,
+            member,
+            cache,
+        } => {
+            let properties = engine::properties(
+                &archive,
+                &revision,
+                password.as_deref(),
+                &member,
+                cache.as_deref(),
+            )?;
+            reply(&properties, "Cannot write member properties")?;
         }
         Request::Check {
             archive,

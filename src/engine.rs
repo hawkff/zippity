@@ -181,6 +181,7 @@ struct EntryDef {
     finder: bool,
     position: usize,
     crc: Option<u32>,
+    packed: Option<u64>,
     group: Option<u64>,
 }
 
@@ -219,7 +220,7 @@ fn kept_entry<S: serde::Serializer>(
     EntryDef::serialize(entry, serializer)
 }
 
-const KEPT_VERSION: u32 = 1;
+const KEPT_VERSION: u32 = 2;
 
 /// `list`, reusing the listing kept in the private member cache `cache` while the archive's
 /// revision stays the same. The revision covers each volume's inode, size, and change time,
@@ -388,6 +389,7 @@ fn lz4_listing(path: String) -> listing::Listing {
             finder: false,
             position: 0,
             crc: None,
+            packed: None,
             group: None,
         }],
         hidden: 0,
@@ -401,6 +403,60 @@ pub(crate) fn lookup<'a>(index: &'a Index, path: &str) -> Option<&'a Entry> {
         .binary_search_by(|entry| entry.path.as_str().cmp(path))
         .ok()?;
     Some(&index.entries[found])
+}
+
+/// What the properties view tells about a member, about a folder with everything below
+/// it, or about the whole archive.
+#[derive(Serialize)]
+pub struct Properties {
+    pub files: usize,
+    pub folders: usize,
+    pub size: u64,
+    /// Bytes the counted files take in the archive, when the listing tells that for each.
+    pub packed: Option<u64>,
+    /// The CRC-32 of a file's data, when the format stores one.
+    pub crc: Option<u32>,
+}
+
+/// Counts `member` and the members below it; an empty `member` is the whole archive.
+pub fn properties(
+    archive: &Path,
+    revision: &str,
+    password: Option<&str>,
+    member: &str,
+    cache: Option<&Path>,
+) -> Result<Properties> {
+    let index = list_cached(archive, password, cache)?;
+    if index.source.revision != revision {
+        return Err(Error::new("changed", "Archive changed; reopen it"));
+    }
+    let own = if member.is_empty() {
+        None
+    } else {
+        listing::validate_path(member)?;
+        let own = lookup(&index, member);
+        Some(own.ok_or_else(|| Error::new("missing", "Archive member is missing"))?)
+    };
+    let inside = |entry: &&Entry| member.is_empty() || crate::write::under(&entry.path, member);
+    let (folders, files): (Vec<&Entry>, Vec<&Entry>) = index
+        .entries
+        .iter()
+        .filter(inside)
+        .partition(|entry| entry.directory);
+    // A compressed tar packs its members as one stream, and a solid block counts its bytes
+    // for one member, so neither tells what a single member takes.
+    let streamed = index.source.format.compressed_tar();
+    let packed = |entry: &&Entry| match entry.size {
+        0 => Some(0),
+        _ => entry.packed.filter(|_| !streamed && entry.group.is_none()),
+    };
+    Ok(Properties {
+        files: files.len(),
+        folders: folders.len() - usize::from(own.is_some_and(|own| own.directory)),
+        size: files.iter().map(|entry| entry.size).sum(),
+        packed: files.iter().map(packed).sum(),
+        crc: own.filter(|own| !own.directory).and_then(|own| own.crc),
+    })
 }
 
 /// Reads by offset need a decoder that writes a stream; unar only writes files.
