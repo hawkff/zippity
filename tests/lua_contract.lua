@@ -305,6 +305,7 @@ cx.active.current.hovered = nil
 configured:entry { args = { "quit" } }
 assert(environment.ZIPPITY_LISTING_SECONDS == "91", "The helper hears how long a listing may take")
 assert(not pcall(configured.setup, configured, { preview_limit = "big" }), "setup() refuses a limit that is no number")
+assert(not pcall(configured.setup, configured, { listing_timeout = 90000 }), "setup() refuses more time than the helper takes")
 
 -- A loader that Yazi cancels never stores its listing, so its claim lapses and the next
 -- caller lists the archive itself.
@@ -326,6 +327,9 @@ for _, case in ipairs { { held = 99, waits = false }, { held = 102, waits = true
 	assert(listings == 1 and not state.loading[lapsed], "One caller lists the archive")
 	assert((slept > 1.9) == case.waits, "Only a live claim makes the caller wait")
 end
+-- A caller waits for another's listing for as long as setup() lets a listing take.
+state, listings, slept, now = { options = { listing_timeout = 120 }, loading = { [lapsed] = { generation = 0, expires = 200 } } }, 0, 0, 100
+assert(leased:File { url = lapsed_url } and slept > 99, "A waiting caller outlasts a long listing")
 -- A loader whose listing outlasts the claim renews it each second it waits for the helper.
 local margins = {}
 state, listings, now, listing_waits = { loading = {} }, 0, 100, 7

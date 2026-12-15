@@ -301,6 +301,8 @@ local configure = ya.sync(function(state, opts)
 		return value
 	end
 	local limit, seconds = positive("preview_limit"), positive("listing_timeout")
+	-- The helper takes a day at most.
+	if seconds and seconds > 86400 then error("zippity: listing_timeout must be at most 86400") end
 	state.options = { preview_limit = limit and math.floor(limit * 1024 * 1024), listing_timeout = seconds and math.ceil(seconds) }
 	state.persist = true
 	ps.sub_remote("@zippity", function(saved)
@@ -455,7 +457,8 @@ end
 local function ensure(archive)
 	local real, resolve_err = require(".actions"):resolve(api, archive)
 	if not real then return nil, resolve_err end
-	for _ = 1, 1300 do
+	-- Another caller's listing gets the time a listing may take, and a little more.
+	for _ = 1, 20 * ((option("listing_timeout") or 60) + 5) do
 		local record = info(archive)
 		if record and fresh(record) then
 			return record
