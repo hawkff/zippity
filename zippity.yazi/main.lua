@@ -282,6 +282,19 @@ local clear_session = ya.sync(function(state)
 	state.archives, state.passwords, state.auto_previews = {}, {}, {}
 end)
 
+-- Shows a running operation at the right of the header, with its share done when that
+-- is known. Without a label the operation is over.
+local progress = ya.sync(function(state, label, share)
+	state.progress = label and (" [" .. label .. (share and " " .. share .. "%" or "") .. "] ")
+	if not state.progress_shown then
+		state.progress_shown = true
+		Header:children_add(function()
+			return state.progress and ui.Line(state.progress):style(ui.Style():fg("cyan")) or ""
+		end, 400, Header.RIGHT)
+	end
+	ui.render()
+end)
+
 local function failure(kind, message)
 	return { kind = kind, message = message }
 end
@@ -744,8 +757,9 @@ function M:Read(job)
 	end)
 end
 
--- Runs a copy request and returns the helper's final report.
-local function copied(request)
+-- Runs a copy request and returns the helper's final report. `on_bytes` hears of each
+-- run of bytes the helper wrote.
+local function copied(request, on_bytes)
 	local child, spawn_err = spawn(request)
 	if not child then return nil, spawn_err end
 	local done, copy_err
@@ -761,6 +775,8 @@ local function copied(request)
 			copy_err = helper_error(value) or failure("io", "Archive helper failed")
 		elseif value and value.done then
 			done = value
+		elseif value and value.bytes and on_bytes then
+			on_bytes(value.bytes)
 		end
 	end
 	local status = child:wait()
@@ -985,6 +1001,7 @@ function M:unpack(targets, force)
 		return visit(item.entry, source, target, false)
 	end
 	local function stop(err)
+		progress()
 		ya.emit("refresh", {})
 		notify(failure("extract", tostring(err) .. ". Extraction stopped; earlier copies remain"))
 	end
@@ -993,12 +1010,25 @@ function M:unpack(targets, force)
 		local ok, err = plan(target.source, target.target, tostring(target.target.parent.path))
 		if not ok then return stop(err) end
 	end
+	-- The header shows the share of bytes written. A retried pass writes its bytes again,
+	-- and a member of unknown size has no share, so the share stops short of the whole.
+	local total, written, shown = 0, 0, nil
+	for _, batch in ipairs(order) do total = total + batch.size end
+	local function advance(bytes)
+		written = written + bytes
+		local share = total > 0 and math.min(99, math.floor(written * 100 / total)) or nil
+		if share ~= shown then
+			shown = share
+			progress("EXTRACT", share)
+		end
+	end
+	progress("EXTRACT", total > 0 and 0 or nil)
 	-- The helper copies what it can verify and reports damaged members, members lost
 	-- after damage in their solid stream, and partial copies.
 	local damaged, lost, partial, outside = {}, {}, 0, 0
 	for _, queue in ipairs { order, folders } do
 		for _, batch in ipairs(queue) do
-			local report, err = copied(batch.request)
+			local report, err = copied(batch.request, advance)
 			if not report then return stop(fs_error(err)) end
 			local expected = batch.size
 			for _, member in ipairs(report.damaged or {}) do
@@ -1014,6 +1044,7 @@ function M:unpack(targets, force)
 			if report.done ~= expected and not batch.unknown then return stop(fs_error(failure("io", "Extraction did not complete"))) end
 		end
 	end
+	progress()
 	ya.emit("refresh", {})
 	local links = outside > 0 and string.format(". Skipped %d %s pointing outside the destination", outside, outside == 1 and "link" or "links") or ""
 	if #damaged + #lost > 0 then
@@ -1090,6 +1121,6 @@ api.address, api.is_archive, api.announce = address, is_archive, announce
 api.invalidate, api.search_entries = invalidate, search_entries
 api.track_cache, api.forget, api.cache_dirs = track_cache, forget, cache_dirs
 api.materialize = function(url) return M:materialize(url) end
-api.seconds, api.stat_at = seconds, stat_at
+api.seconds, api.stat_at, api.progress = seconds, stat_at, progress
 
 return M

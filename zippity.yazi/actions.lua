@@ -38,6 +38,13 @@ local function archive_at(api)
 	if api.is_archive(cwd) then return api.address(cwd), hovered, cwd end
 	if hovered and hovered.spec.is_regular then return tostring(hovered.path), hovered, cwd end
 end
+-- Runs a helper request that can take a while under a label in the header.
+local function working(api, label, request)
+	api.progress(label)
+	local result, err = api.rpc(request)
+	api.progress()
+	return result, err
+end
 local function load(api, archive)
 	for _ = 1, 3 do
 		local value, err = api.ensure(archive)
@@ -96,8 +103,8 @@ function A:save(api, archive)
 		ya.emit("refresh", {})
 		return true
 	end
-	local index, err = api.rpc { op = "apply", archive = draft.source, revision = draft.revision,
-		password = api.password(archive), changes = draft.changes }
+	local index, err = working(api, "SAVE", { op = "apply", archive = draft.source, revision = draft.revision,
+		password = api.password(archive), changes = draft.changes })
 	if not index then api.notify(err); return false end
 	state_set("drafts", archive)
 	api.invalidate(archive)
@@ -357,8 +364,8 @@ function A:create(api)
 	if not sources then return end
 	local choice = ask(api, function(format) return tostring(cwd:join("archive." .. format)) end)
 	if not choice then return end
-	local result, err = api.rpc { op = "create", sources = sources, destination = choice.destination, format = choice.format,
-		password = choice.password, options = choice.options }
+	local result, err = working(api, "CREATE", { op = "create", sources = sources, destination = choice.destination,
+		format = choice.format, password = choice.password, options = choice.options })
 	if not result then return api.notify(err) end
 	ya.emit("reveal", { Url(result.path) })
 end
@@ -375,8 +382,8 @@ function A:quick(api)
 	local base = #selected == 1 and selected[1].name or "archive"
 	for attempt = 0, 99 do
 		local name = (attempt == 0 and base or base .. "_" .. attempt) .. "." .. format
-		local result, err = api.rpc { op = "create", sources = sources, destination = tostring(folder:join(name)),
-			format = format, options = options }
+		local result, err = working(api, "CREATE", { op = "create", sources = sources, destination = tostring(folder:join(name)),
+			format = format, options = options })
 		if result then return ya.emit("reveal", { Url(result.path) }) end
 		-- The helper refuses an existing destination, so a taken name moves on to the next.
 		if err.kind ~= "exists" then return api.notify(err) end
@@ -404,9 +411,9 @@ function A:save_as(api, archive)
 	if not choice then return end
 	if record.encrypted and not choice.password and not ya.confirm { pos = { "center", w = 55, h = 8 },
 		title = "Save without a password?", body = "The new archive will not be encrypted. The source stays unchanged." } then return end
-	local result, rpc_err = api.rpc { op = "convert", archive = source, revision = record.source.revision,
+	local result, rpc_err = working(api, "CREATE", { op = "convert", archive = source, revision = record.source.revision,
 		password = api.password(archive), destination = choice.destination, format = choice.format,
-		options = choice.options, new_password = choice.password }
+		options = choice.options, new_password = choice.password })
 	if not result then return api.notify(rpc_err) end
 	ya.emit("reveal", { Url(result.path) })
 end
@@ -450,7 +457,7 @@ function A:entry(api, action)
 	local record, err = load(api, archive)
 	if not record then return api.notify(err) end
 	if action == "check" then
-		local _, check_err = api.rpc { op = "check", archive = record.source.archive, revision = record.source.revision, password = api.password(archive) }
+		local _, check_err = working(api, "VERIFY", { op = "check", archive = record.source.archive, revision = record.source.revision, password = api.password(archive) })
 		if check_err then return api.notify(check_err) end
 		return ya.notify { title = "Zippity", content = self:dirty(archive) and "Source archive verified. Pending changes are checked when saved." or "Archive integrity verified.", level = "info", timeout = 5 }
 	end

@@ -1,6 +1,7 @@
 local state = {}
 local events, notifications, attempts, previews = {}, {}, {}, {}
 local listings, listing_waits, on_listing_wait = 0, 0, nil
+local copy_lines, on_copy_line = {}, nil
 ya = {
 	sync = function(fn) return function(...) return fn(state, ...) end end,
 	drop = function() end,
@@ -47,6 +48,14 @@ Command = setmetatable({ PIPED = 1, NULL = 2 }, {
 				end
 				return "HEAD\n", 0
 			end
+			-- A copy prints one line for each run of bytes it wrote, then its report.
+			function child:read_line()
+				assert(self.request.op == "copy_many")
+				if #copy_lines == 0 then return nil, 2 end
+				on_copy_line()
+				return table.remove(copy_lines, 1), 0
+			end
+			function child:wait() return { success = true } end
 			function child:wait_with_output()
 				if self.request.op == "list" then
 					listings = listings + 1
@@ -246,6 +255,31 @@ for _, nightly in ipairs { false, true } do
 		assert(shaped:Read { url = node("big.bin"), offset = 2, len = 3 } == "zzz" and #reads == 1)
 	end
 end
+
+-- An extraction shows the share of bytes written in the header and clears it at the end.
+local header, shares = nil, {}
+Header = { RIGHT = 1, children_add = function(_, child) header = child end }
+ui.render = function() end
+ui.Line = function(text)
+	local line = { text = text }
+	function line:style() return self end
+	return line
+end
+ui.Style = function()
+	local style = {}
+	function style:fg() return self end
+	return style
+end
+copy_lines = { { bytes = 50 }, { bytes = 50 }, { done = 100 } }
+on_copy_line = function() shares[#shares + 1] = header().text end
+state = { archives = { [shapes] = { source = { archive = shapes, revision = "fixture", volumes = {} }, stamps = {},
+	preview_limit = 1, children = { [""] = { "big.bin" } },
+	entries = { [""] = { path = "", directory = true, size = 0 }, ["big.bin"] = { path = "big.bin", size = 100 } } } } }
+fs = { stat = function() end }
+dofile("zippity.yazi/main.lua"):unpack({ { source = node("big.bin"),
+	target = { path = "/out/big.bin", name = "big.bin", stem = "big", ext = "bin", parent = { path = "/out" } } } }, false)
+assert(table.concat(shares, "|") == " [EXTRACT 0%] | [EXTRACT 50%] | [EXTRACT 99%] ", table.concat(shares, "|"))
+assert(header() == "", "The header clears when the extraction ends")
 
 -- A loader that Yazi cancels never stores its listing, so its claim lapses and the next
 -- caller lists the archive itself.
