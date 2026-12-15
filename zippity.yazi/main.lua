@@ -27,7 +27,7 @@ local SUFFIXES = {}
 for suffix in ([[zip zipx jar apk aar cbz epub xpi ipa appx rar cbr 7z tar tgz tbz tbz2 txz
 	tzst taz tar.gz tar.bz2 tar.xz tar.zst tar.lzma tar.z tar.lz4 gz bz2 xz zst lzma z lz4 iso a ar deb udeb arj cab chm cpio cramfs dmg exe lzh lha
 	msi msp msm pkg xar xip rpm wim swm esd squashfs img fat ntfs ext ext2 ext3 ext4 hfs hfsx
-	apfs gpt qcow qcow2 vdi vhd vhdx vmdk simg sit sitx sea lzx]]):gmatch("%S+") do SUFFIXES[suffix] = true end
+	apfs gpt qcow qcow2 vdi vhd vhdx vmdk simg sit sitx sea lzx ace alz arc ark pak zoo]]):gmatch("%S+") do SUFFIXES[suffix] = true end
 
 local function supported(name)
 	name = name:lower()

@@ -30,15 +30,27 @@ def run(*command, cwd=None):
     subprocess.run(command, cwd=cwd, check=True, capture_output=True, env=ENV)
 
 
+def crc16(data):
+    crc = 0
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0xA001 if crc & 1 else crc >> 1
+    return crc
+
+
+def arc(items):
+    """An ARC archive with stored members: {name: text}."""
+    out = b''
+    for name, text in items.items():
+        data = text.encode()
+        sizes = struct.pack('<IHHHI', len(data), 0x5821, 0x6000, crc16(data), len(data))
+        out += b'\x1a\x02' + name.encode().ljust(13, b'\0') + sizes + data
+    return out + b'\x1a\x00'
+
+
 def stuffit(items):
     """A classic StuffIt archive with stored data forks; a folder is (name, [items])."""
-    def crc16(data):
-        crc = 0
-        for byte in data:
-            crc ^= byte
-            for _ in range(8):
-                crc = (crc >> 1) ^ 0xA001 if crc & 1 else crc >> 1
-        return crc
     def entry(name, data=b'', method=0):
         header = bytearray(112)
         header[0] = header[1] = method
@@ -303,6 +315,11 @@ with tempfile.TemporaryDirectory() as temporary:
         damaged = bytearray(INNER_TEXT.encode())
         damaged[0] ^= 1
         assert sidecar.read_bytes() == bytes(damaged) and sidecar.stat().st_mode & 0o777 == 0o600
+
+    @fixture('sample.arc', ['lsar', 'unar'])
+    def _(archive):
+        archive.write_bytes(arc({'ROOT.TXT': ROOT_TEXT, 'INNER.TXT': INNER_TEXT}))
+        check(archive, {'ROOT.TXT': ROOT_TEXT, 'INNER.TXT': INNER_TEXT}, format='unar')
 
     # Content decides, not the name: a ZIP named .bin opens, and plain text does not.
     disguised = work / 'disguised.bin'
