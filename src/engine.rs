@@ -1524,10 +1524,15 @@ pub fn run<W: Write + Send>(
     } else {
         Operation::Extract(members)
     };
-    // Plain listings are quick. Other runs get an hour plus a second for every MiB they write,
-    // counting at most a hundred times the archive's size, so an unsized stream also ends.
+    // Plain listings are quick: they get a minute, or what ZIPPITY_LISTING_SECONDS says for
+    // slow disks. Other runs get an hour plus a second for every MiB they write, counting at
+    // most a hundred times the archive's size, so an unsized stream also ends.
     let timeout = if members.is_empty() && !source.format.compressed_tar() {
-        60
+        std::env::var("ZIPPITY_LISTING_SECONDS")
+            .ok()
+            .and_then(|seconds| seconds.parse().ok())
+            .filter(|seconds| (1..=86_400).contains(seconds))
+            .unwrap_or(60)
     } else {
         let packed: u64 = source.volumes.iter().map(|volume| volume.size).sum();
         3600 + limit.min(packed.saturating_mul(100)) / (1024 * 1024)

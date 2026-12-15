@@ -1,7 +1,7 @@
 local state = {}
 local events, notifications, attempts, previews = {}, {}, {}, {}
 local listings, listing_waits, on_listing_wait = 0, 0, nil
-local copy_lines, on_copy_line = {}, nil
+local copy_lines, on_copy_line, environment = {}, nil, {}
 ya = {
 	sync = function(fn) return function(...) return fn(state, ...) end end,
 	drop = function() end,
@@ -33,6 +33,7 @@ Command = setmetatable({ PIPED = 1, NULL = 2 }, {
 		function command:stdin() return self end
 		function command:stdout() return self end
 		function command:stderr() return self end
+		function command:env(key, value) environment[key] = value; return self end
 		function command:spawn()
 			local child = {}
 			function child:write_all(value) self.request = value; return true end
@@ -282,6 +283,30 @@ dofile("zippity.yazi/main.lua"):unpack({ { source = node("big.bin"),
 assert(table.concat(shares, "|") == " [EXTRACT 0%]  [VERIFY] | [EXTRACT 50%]  [VERIFY] | [EXTRACT 99%]  [VERIFY] ", table.concat(shares, "|"))
 assert(header().text == " [VERIFY] ", "The extraction's label goes when it ends, and the other stays")
 
+-- setup() takes a preview limit and a listing time. After it, a changed setting goes to
+-- Yazi's saved state, which hands the settings back on the next start.
+local restore, published
+ps = {
+	sub_remote = function(kind, receive) assert(kind == "@zippity"); restore = receive end,
+	pub_to = function(receiver, kind, value) assert(receiver == 0 and kind == "@zippity"); published = value end,
+}
+state = { cache_dirs = { ["/clean"] = shapes }, archives = { [shapes] = { source = { archive = shapes, revision = "fixture", volumes = {} },
+	stamps = {}, preview_limit = 32 * 1024 * 1024, entries = { ["big.bin"] = { path = "big.bin", size = 2 * 1024 * 1024 } } } } }
+local configured = dofile("zippity.yazi/main.lua")
+configured:setup { preview_limit = 1, listing_timeout = 90.5 }
+local large, large_err = configured:materialize(node("big.bin"), true)
+assert(not large and large_err.kind == "limit", "setup() sets the preview limit")
+cx.active.current.hovered = { url = Url("/files/x.zip"), stat = {}, cha = {} }
+configured:entry { args = { "metadata" } }
+assert(published.preserve_metadata == true, "A changed setting goes to Yazi's saved state")
+restore { keep_damaged = true }
+assert(state.settings.keep_damaged and not state.settings.preserve_metadata, "Saved settings come back")
+cx.active.current.hovered = nil
+configured:entry { args = { "quit" } }
+assert(environment.ZIPPITY_LISTING_SECONDS == "91", "The helper hears how long a listing may take")
+assert(not pcall(configured.setup, configured, { preview_limit = "big" }), "setup() refuses a limit that is no number")
+assert(not pcall(configured.setup, configured, { listing_timeout = 90000 }), "setup() refuses more time than the helper takes")
+
 -- A loader that Yazi cancels never stores its listing, so its claim lapses and the next
 -- caller lists the archive itself.
 Cha, Stat = function(value) return value end, nil
@@ -302,6 +327,9 @@ for _, case in ipairs { { held = 99, waits = false }, { held = 102, waits = true
 	assert(listings == 1 and not state.loading[lapsed], "One caller lists the archive")
 	assert((slept > 1.9) == case.waits, "Only a live claim makes the caller wait")
 end
+-- A caller waits for another's listing for as long as setup() lets a listing take.
+state, listings, slept, now = { options = { listing_timeout = 120 }, loading = { [lapsed] = { generation = 0, expires = 200 } } }, 0, 0, 100
+assert(leased:File { url = lapsed_url } and slept > 99, "A waiting caller outlasts a long listing")
 -- A loader whose listing outlasts the claim renews it each second it waits for the helper.
 local margins = {}
 state, listings, now, listing_waits = { loading = {} }, 0, 100, 7

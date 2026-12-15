@@ -278,6 +278,38 @@ local cache_dirs = ya.sync(function(state, removed)
 	return state.cache_dirs
 end)
 
+-- What setup() chose: the preview limit in bytes and the seconds a listing may take.
+local option = ya.sync(function(state, key) return (state.options or {})[key] end)
+
+-- Reads a setting the user changes while Yazi runs, or with `write` stores it. After
+-- setup() the settings go to Yazi's saved state, which brings them back on the next start.
+local setting = ya.sync(function(state, key, value, write)
+	state.settings = state.settings or {}
+	if write then
+		state.settings[key] = value
+		if state.persist then ps.pub_to(0, "@zippity", state.settings) end
+	end
+	return state.settings[key]
+end)
+
+local configure = ya.sync(function(state, opts)
+	local function positive(name)
+		local value = opts[name]
+		if value ~= nil and (type(value) ~= "number" or value <= 0) then
+			error("zippity: " .. name .. " must be a number above zero")
+		end
+		return value
+	end
+	local limit, seconds = positive("preview_limit"), positive("listing_timeout")
+	-- The helper takes a day at most.
+	if seconds and seconds > 86400 then error("zippity: listing_timeout must be at most 86400") end
+	state.options = { preview_limit = limit and math.floor(limit * 1024 * 1024), listing_timeout = seconds and math.ceil(seconds) }
+	state.persist = true
+	ps.sub_remote("@zippity", function(saved)
+		if type(saved) == "table" then state.settings = saved end
+	end)
+end)
+
 local clear_session = ya.sync(function(state)
 	state.archives, state.passwords, state.auto_previews = {}, {}, {}
 end)
@@ -334,12 +366,18 @@ local function helper_error(err)
 	return err
 end
 
+-- The helper's command, which hears how long a listing may take when setup() says so.
+local function helper()
+	local command, seconds = Command("zippity"), option("listing_timeout")
+	return seconds and command:env("ZIPPITY_LISTING_SECONDS", string.format("%d", seconds)) or command
+end
+
 local function spawn(request)
 	local encoded, err = ya.json_encode(request)
 	if not encoded then
 		return nil, failure("request", tostring(err))
 	end
-	local child, spawn_err = Command("zippity"):stdin(Command.PIPED):stdout(Command.PIPED):stderr(Command.PIPED):spawn()
+	local child, spawn_err = helper():stdin(Command.PIPED):stdout(Command.PIPED):stderr(Command.PIPED):spawn()
 	if not child then
 		return nil, failure("dependency", "Cannot start zippity; install the Rust helper on PATH: " .. tostring(spawn_err))
 	end
@@ -419,7 +457,9 @@ end
 local function ensure(archive)
 	local real, resolve_err = require(".actions"):resolve(api, archive)
 	if not real then return nil, resolve_err end
-	for _ = 1, 1300 do
+	-- Another caller's listing gets the time a listing may take, and a little more. A
+	-- compressed tar is not held to a shorter time, so the wait is never shorter either.
+	for _ = 1, 20 * (math.max(option("listing_timeout") or 60, 60) + 5) do
 		local record = info(archive)
 		if record and fresh(record) then
 			return record
@@ -530,6 +570,11 @@ local function prompt(archive, member)
 	remember(archive, member, value)
 	return true
 end
+
+-- Optional, from init.lua: `preview_limit` in MiB and `listing_timeout` in seconds. Calling
+-- it also keeps the settings chosen in the archive actions menu and the creation dialog
+-- across restarts.
+function M:setup(opts) configure(opts or {}) end
 
 function M:entry(job)
 	local url, directory, cwd = context()
@@ -652,7 +697,7 @@ function M:materialize(url, automatic)
 		if not prompt(item.archive) then return nil, failure("cancelled", "Preview cancelled") end
 	end
 	if item.entry.backing and stat_at(Url(item.entry.backing)) then return item.entry.backing end
-	if item.entry.unknown_size or item.entry.size > item.record.preview_limit then
+	if item.entry.unknown_size or item.entry.size > (option("preview_limit") or item.record.preview_limit) then
 		if automatic then return nil, failure("limit", "Large member: press Alt-p or l to confirm previewing it.") end
 		local body = item.entry.unknown_size and "Its size is unknown until it is decompressed. This writes it to a private cache. Extraction does not need this preview copy."
 			or string.format("This writes %.1f MiB to a private cache. Extraction does not need this preview copy.", item.entry.size / 1024 / 1024)
@@ -925,7 +970,7 @@ end
 
 -- Copies archive members to local targets in as few helper requests as possible.
 function M:unpack(targets, force)
-	local preserve, taken, groups, order, folders = require(".actions"):preserve_metadata(), {}, {}, {}, {}
+	local preserve, taken, groups, order, folders = setting("preserve_metadata") == true, {}, {}, {}, {}
 	-- Members of one archive that share a password go to the helper in one request.
 	-- Folder metadata goes in separate requests that run after every copy, since a
 	-- read-only folder would block later writes into it.
@@ -940,7 +985,7 @@ function M:unpack(targets, force)
 			if not protected then return nil, fs_error(err) end
 			groups[key] = { size = 0, sizes = {}, members = {}, request = { op = "copy_many", archive = item.record.source.archive,
 				revision = item.record.source.revision, password = secret, overwrite = force,
-				preserve_metadata = preserve, keep_damaged = require(".actions"):keep_damaged(), root = root, cache = item.record.cache,
+				preserve_metadata = preserve, keep_damaged = setting("keep_damaged") == true, root = root, cache = item.record.cache,
 				protected = #protected > 0 and protected or nil } }
 			local queue = list == "files" and order or folders
 			queue[#queue + 1] = groups[key]
@@ -1197,5 +1242,6 @@ api.invalidate, api.search_entries = invalidate, search_entries
 api.track_cache, api.forget, api.cache_dirs = track_cache, forget, cache_dirs
 api.materialize = function(url) return M:materialize(url) end
 api.seconds, api.stat_at, api.progress = seconds, stat_at, progress
+api.setting, api.helper = setting, helper
 
 return M

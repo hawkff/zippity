@@ -284,4 +284,16 @@ with tempfile.TemporaryDirectory() as temporary:
         preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (64, hard)))
     assert output.returncode == 0, output.stderr.decode()
     assert all((copies / f'{number}.txt').read_text() == str(number) for number in range(300))
+    # A listing gets a minute, or the seconds that ZIPPITY_LISTING_SECONDS names.
+    slow = root / 'slow'
+    slow.mkdir()
+    (slow / '7zz').write_text('#!/usr/bin/env python3\nimport os, sys, time\n'
+        'time.sleep(2 if sys.argv[1] == "l" else 0)\n'
+        f'os.execv({executable!r}, [{executable!r}, *sys.argv[1:]])\n')
+    (slow / '7zz').chmod(0o700)
+    waiting = {**os.environ, 'PATH': str(slow) + os.pathsep + os.environ['PATH']}
+    listing = {'op':'list','archive':str(root / 'many.zip')}
+    hurried = request(listing, success=False, env={**waiting, 'ZIPPITY_LISTING_SECONDS': '1'})
+    assert json.loads(hurried.stderr)['kind'] == 'limit', hurried.stderr
+    request(listing, env={**waiting, 'ZIPPITY_LISTING_SECONDS': '30'})
     print('7z, tar families, ISO 9660/UDF images, integrity, metadata, and batched copies passed')
