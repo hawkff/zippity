@@ -15,6 +15,11 @@ local function stat_of(file) return NIGHTLY and file.stat or file.cha end
 -- A path's own metadata, not that of a link's target. Nightly builds since 2026-11-09 have
 -- fs.lstat for it, and their fs.stat follows links; older builds take a flag.
 local function stat_at(url) return (fs.lstat or fs.stat or fs.cha)(url, false) end
+-- What a path leads to, through any links.
+local function stat_through(url)
+	if fs.lstat then return fs.stat(url) end
+	return fs.cha(url, true)
+end
 
 -- Members with these names open as nested archives without a content probe. Every
 -- other file opens when the helper recognizes its content.
@@ -519,7 +524,9 @@ function M:entry(job)
 	if action == "paste" or action == "paste-force" then
 		return self:paste(cwd, action == "paste-force")
 	end
-	if action == "extract" then return self:extract_archives(selection()) end
+	-- Only the files: the selection's second value is the current folder.
+	if action == "extract" then return self:extract_archives((selection())) end
+	if action == "extract-to" then return self:extract_to(selection()) end
 	if action == "quit" or action == "quit-no-cwd" then
 		if not require(".actions"):before_close(api) then return end
 		for root in pairs(cache_dirs()) do
@@ -820,9 +827,30 @@ function M:paste(cwd, force)
 	return self:unpack(targets, force)
 end
 
--- Unpacks whole archives beside themselves. A single top-level member lands as it is;
--- several go into a folder named after the archive. Free names keep existing files.
-function M:extract_archives(files)
+-- Asks for a folder and unpacks the selected archives into it.
+function M:extract_to(files, cwd)
+	local value, event = ya.input { pos = { "center", w = 65 }, title = "Extract into folder",
+		value = cwd.spec.is_regular and tostring(cwd.path) or "", history = "" }
+	if event ~= 1 or value == "" then return end
+	-- Yazi 26.9.1 expands variables but not the home folder.
+	local home = os.getenv("HOME")
+	if home and (value == "~" or value:sub(1, 2) == "~/") then value = home .. value:sub(2) end
+	local folder = fs.expand_url(value)
+	local path = tostring(folder.path)
+	if path:sub(1, 1) ~= "/" then
+		if not cwd.spec.is_regular then return notify(failure("unsupported", "Name the folder by its full path")) end
+		folder = cwd:join(path)
+	end
+	if not folder.spec.is_regular then return notify(failure("unsupported", "Extract into a local folder")) end
+	local existing = stat_through(folder)
+	if existing and not existing.is_dir then return notify(failure("exists", "The destination is not a folder")) end
+	return self:extract_archives(files, folder)
+end
+
+-- Unpacks whole archives beside themselves, or into `folder`, which is made if it is
+-- missing. A single top-level member lands as it is; several go into a folder named after
+-- the archive. Free names keep existing files.
+function M:extract_archives(files, folder)
 	-- Every archive opens before any folder is made, so a later failure leaves none behind.
 	local plans = {}
 	for _, url in ipairs(files) do
@@ -843,17 +871,21 @@ function M:extract_archives(files)
 		if #top == 0 then return notify(failure("empty", "The archive has no members to extract")) end
 		plans[#plans + 1] = { url = url, record = record, top = top }
 	end
+	if folder and not stat_through(folder) then
+		local ok, create_err = fs.create("dir_all", folder)
+		if not ok then return notify(failure("extract", tostring(create_err))) end
+	end
 	local targets = {}
 	for _, plan in ipairs(plans) do
 		announce(plan.record)
-		local into = plan.url.parent
+		local into = folder or plan.url.parent
 		if #plan.top > 1 then
 			local name = require(".actions"):archive_stem(plan.url.name)
-			local folder, folder_err = destination(into:join(name), true, false, {})
-			if not folder then return notify(failure("extract", tostring(folder_err))) end
-			local ok, create_err = fs.create("dir", folder)
+			local named, named_err = destination(into:join(name), true, false, {})
+			if not named then return notify(failure("extract", tostring(named_err))) end
+			local ok, create_err = fs.create("dir", named)
 			if not ok then return notify(failure("extract", tostring(create_err))) end
-			into = folder
+			into = named
 		end
 		local root = Url("zippity://archive/" .. plan.record.source.archive)
 		for _, entry in ipairs(plan.top) do
