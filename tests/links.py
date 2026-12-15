@@ -114,6 +114,22 @@ with tempfile.TemporaryDirectory() as temporary:
     copied = {e['path']: e.get('link') for e in call('list', archive=result['path'])['entries']}
     assert copied == {'pack': None, 'pack/file.txt': None, 'pack/link': 'file.txt'}, copied
     assert not list(root.glob('.zippity-write-*'))
+    # A case-insensitive staging folder can turn a target into a path through another
+    # link. Save As must refuse the whole copy rather than silently drop that member.
+    if (root / 'CLEAN').is_dir():
+        alias = root / 'alias'
+        alias.mkdir()
+        os.symlink('real', alias / 'dir')
+        os.symlink('DIR/file', alias / 'via')
+        original = root / 'alias.zip'
+        call('create', sources=[str(alias)], destination=str(original), format='zip', options={})
+        alias_index = call('list', archive=str(original))
+        assert not alias_index['hidden'] and len([e for e in alias_index['entries'] if 'link' in e]) == 2
+        target = root / 'alias.tar'
+        error = call('convert', good=False, archive=str(original), revision=alias_index['source']['revision'],
+            destination=str(target), format='tar', options={})
+        assert error['kind'] == 'unsupported' and not target.exists(), error
+        assert not list(root.glob('.zippity-write-*'))
     extra = root / 'extra'
     extra.mkdir()
     os.symlink('pack/file.txt', extra / 'inside')

@@ -362,7 +362,7 @@ fn execute() -> Result<()> {
                 format,
                 &options,
                 password.as_deref(),
-                true,
+                None,
             )?;
             serde_json::to_writer(
                 std::io::stdout().lock(),
@@ -491,8 +491,9 @@ fn execute() -> Result<()> {
             preserve_metadata,
             cache,
         } => {
+            let index = engine::list_cached(&archive, password.as_deref(), cache.as_deref())?;
             let report = engine::copy_many(
-                &archive,
+                &index,
                 &revision,
                 password.as_deref(),
                 &[engine::Target {
@@ -505,7 +506,6 @@ fn execute() -> Result<()> {
                     preserve_metadata,
                     keep_damaged: false,
                     finder: true,
-                    cache: cache.as_deref(),
                 },
                 None,
             )?;
@@ -532,8 +532,9 @@ fn execute() -> Result<()> {
             root,
             cache,
         } => {
+            let index = engine::list_cached(&archive, password.as_deref(), cache.as_deref())?;
             let report = engine::copy_many(
-                &archive,
+                &index,
                 &revision,
                 password.as_deref(),
                 &files,
@@ -543,7 +544,6 @@ fn execute() -> Result<()> {
                     preserve_metadata,
                     keep_damaged,
                     finder: true,
-                    cache: cache.as_deref(),
                 },
                 root.as_deref(),
             )?;

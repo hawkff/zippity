@@ -73,10 +73,18 @@ local search_entries = ya.sync(function(state, archive, query)
 	return found
 end)
 
-local track_cache = ya.sync(function(state, root, owner)
+local function track_cache(state, root, owner)
 	state.cache_dirs = state.cache_dirs or {}
 	state.cache_dirs[root] = owner
-end)
+	if not state.cleanup_registered then
+		state.cleanup_registered = true
+		ps.sub("bye", function()
+			for path in pairs(state.cache_dirs) do
+				os.execute("zippity --clean-cache " .. ya.quote(path))
+			end
+		end)
+	end
+end
 
 local password = ya.sync(function(state, archive, member)
 	local passwords = (state.passwords or {})[archive] or {}
@@ -242,16 +250,7 @@ local cache_root = ya.sync(function(state, archive, revision, root)
 	if not record or record.source.revision ~= revision then return nil end
 	if root and not record.cache then
 		record.cache = root
-		state.cache_dirs = state.cache_dirs or {}
-		state.cache_dirs[root] = record.source.archive
-		if not state.cleanup_registered then
-			state.cleanup_registered = true
-			ps.sub("bye", function()
-				for path in pairs(state.cache_dirs or {}) do
-					os.execute("zippity --clean-cache " .. ya.quote(path))
-				end
-			end)
-		end
+		track_cache(state, root, record.source.archive)
 	end
 	return record.cache
 end)
@@ -838,8 +837,7 @@ function M:Read(job)
 	end)
 end
 
--- Runs a copy request and returns the helper's final report. `on_bytes` hears of each
--- run of bytes the helper wrote.
+-- Copies and Save As print progress before the final report or archive path.
 local function copied(request, on_bytes)
 	local child, spawn_err = spawn(request)
 	if not child then return nil, spawn_err end
@@ -849,12 +847,12 @@ local function copied(request, on_bytes)
 		if event == 2 then break end
 		if not line then
 			child:start_kill()
-			return nil, failure("io", "Cannot read extraction progress")
+			return nil, failure("io", "Cannot read archive operation progress")
 		end
 		local value = ya.json_decode(line)
 		if event == 1 then
 			copy_err = helper_error(value) or failure("io", "Archive helper failed")
-		elseif value and value.done then
+		elseif value and (value.done or value.path) then
 			done = value
 		elseif value and value.bytes and on_bytes then
 			on_bytes(value.bytes)
@@ -862,7 +860,7 @@ local function copied(request, on_bytes)
 	end
 	local status = child:wait()
 	if copy_err or not status or not status.success or not done then
-		return nil, copy_err or failure("io", "Extraction did not complete")
+		return nil, copy_err or failure("io", "Archive operation did not complete")
 	end
 	return done
 end
@@ -1264,7 +1262,8 @@ api.rpc, api.ensure, api.locate = rpc, ensure, locate
 api.password, api.prompt, api.notify = password, prompt, notify
 api.address, api.is_archive, api.announce = address, is_archive, announce
 api.invalidate, api.search_entries = invalidate, search_entries
-api.track_cache, api.forget, api.cache_dirs = track_cache, forget, cache_dirs
+api.track_cache, api.forget, api.cache_dirs = ya.sync(track_cache), forget, cache_dirs
+api.copied = copied
 api.materialize = function(url) return M:materialize(url) end
 api.extract = function(job) return M:extract(job) end
 api.seconds, api.stat_at, api.progress = seconds, stat_at, progress

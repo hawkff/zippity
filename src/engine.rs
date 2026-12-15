@@ -69,7 +69,12 @@ pub fn list(archive: &Path, password: Option<&str>) -> Result<Index> {
         link_targets(&source, &mut listing.entries, password);
     }
     listing.hidden += listing::contain_links(&mut listing.entries);
-    let metadata = listing::split_mac_metadata(&mut listing.entries);
+    // A single stream has no companion files, even when its payload is named __MACOSX.
+    let metadata = if source.format.single_file() {
+        Vec::new()
+    } else {
+        listing::split_mac_metadata(&mut listing.entries)
+    };
     source.unchanged()?;
     Ok(Index {
         source,
@@ -618,15 +623,13 @@ fn crc32(crc: u32, data: &[u8]) -> u32 {
 
 /// How copies treat existing destinations, archived metadata, and damaged members.
 #[derive(Clone, Copy)]
-pub struct Flags<'a> {
+pub struct Flags {
     pub overwrite: bool,
     pub preserve_metadata: bool,
     /// Keep the bytes 7zz produced for a damaged member as `<destination>.damaged`.
     pub keep_damaged: bool,
     /// Give copies and folders their macOS Finder metadata from the archive, on macOS.
     pub finder: bool,
-    /// A private member cache that keeps the archive's listing between requests.
-    pub cache: Option<&'a Path>,
 }
 
 /// What a copy request produced. A damaged member failed its own checks. A lost member
@@ -657,29 +660,28 @@ enum State {
 /// this; a failure of the whole run fails the request. Copies are published under the
 /// destination checks taken when the request started.
 pub fn copy_many(
-    archive: &Path,
+    index: &Index,
     revision: &str,
     password: Option<&str>,
     files: &[Target],
     directories: &[Target],
-    flags: Flags<'_>,
+    flags: Flags,
     root: Option<&Path>,
 ) -> Result<Report> {
-    let index = list_cached(archive, password, flags.cache)?;
     if index.source.revision != revision {
         return Err(Error::new("changed", "Archive changed; reopen it"));
     }
     let mut folders = Vec::new();
     for target in directories {
         listing::validate_path(&target.member)?;
-        let folder = lookup(&index, &target.member)
+        let folder = lookup(index, &target.member)
             .filter(|entry| entry.directory)
             .ok_or_else(|| Error::new("missing", "Archive folder is missing"))?;
         folders.push((target, folder));
     }
     let (mut pending, mut links) = (Vec::new(), Vec::new());
     for target in files {
-        let entry = member(&index, &target.member, revision)?;
+        let entry = member(index, &target.member, revision)?;
         index.source.check_destination(&target.destination)?;
         let before = destination_stamp(&target.destination, entry.link.is_some())?;
         if before.is_some() && !flags.overwrite {
@@ -821,7 +823,7 @@ pub fn copy_many(
             .chain(folders.iter().map(|(_, folder)| *folder))
             .filter(|entry| entry.finder)
             .collect();
-        finder_data(&index, &described, password)
+        finder_data(index, &described, password)
     } else {
         BTreeMap::new()
     };

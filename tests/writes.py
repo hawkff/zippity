@@ -214,8 +214,12 @@ with tempfile.TemporaryDirectory() as temporary:
         assert error['kind'] == kind, error
         assert ((root / target).read_bytes() if (root / target).exists() else None) == before
     index = call('list', archive=str(root / 'batch.zip'), password='fixture-password')
+    log.write_text('')
     result = call('convert', archive=str(root / 'batch.zip'), revision=index['source']['revision'], password='fixture-password',
-        destination=str(root / 'batch-copy.7z'), format='7z', options={'level':5}, new_password='fixture-password')
+        destination=str(root / 'batch-copy.7z'), format='7z', options={'level':5}, new_password='fixture-password', env=env)
+    counts = collections.Counter(tuple(json.loads(line)) for line in log.read_text().splitlines())
+    # One listing for the source, one to check the finished copy.
+    assert counts['7zz', 'l'] == 2, counts
     copied = call('list', archive=result['path'], password='fixture-password')
     assert next(e for e in copied['entries'] if e['path'] == 'batch')['mode'] == 0o555
     assert not list(root.glob('.zippity-write-*')), 'Save As left private staging behind'

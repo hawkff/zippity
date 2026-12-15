@@ -51,7 +51,8 @@ end
 -- Runs a helper request that can take a while under a label in the header.
 local function working(api, label, request)
 	local shown = api.progress(nil, label)
-	local result, err = api.rpc(request)
+	local run = request.op == "convert" and api.copied or api.rpc
+	local result, err = run(request)
 	api.progress(shown)
 	return result, err
 end
@@ -293,8 +294,10 @@ function A:edit_member(api, archive, hovered)
 	if not child then return api.notify(fail("Cannot start the editor: " .. tostring(spawn_err))) end
 	if not status or not status.success then return api.notify(fail("The editor failed, so nothing was staged")) end
 	local after = api.stat_at(Url(target))
-	if not after then return api.notify(fail("The editor left no file to stage")) end
-	if before and after.len == before.len and api.seconds(after.mtime) == api.seconds(before.mtime) then
+	if not after or after.is_dir or after.is_link then return api.notify(fail("The editor left no regular file to stage")) end
+	-- An editor can keep the modification time when it rewrites a file in place.
+	if before and after.len == before.len and api.seconds(after.mtime) == api.seconds(before.mtime)
+		and api.seconds(after.ctime) == api.seconds(before.ctime) then
 		return ya.notify { title = "Zippity", content = "The member is unchanged.", level = "info", timeout = 4 }
 	end
 	local changes, stage_err = api.rpc { op = "stage", sources = { target }, prefix = "" }

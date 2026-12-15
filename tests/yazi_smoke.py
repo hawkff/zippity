@@ -77,9 +77,9 @@ def run():
         request = {"op": "create", "sources": [str(sources / "tagged-dir")], "destination": str(tagged),
             "format": "zip", "options": {"level": 5}}
         subprocess.run([REPO / "target/debug/zippity"], input=json.dumps(request).encode(), capture_output=True, check=True)
-        # An editor that appends a line and leaves, under a path that needs its quotes.
+        # A same-length edit that preserves the modification time.
         editor = root / "line editor.sh"
-        editor.write_text('#!/bin/sh\nprintf "Edited in the editor.\\n" >> "$1"\n')
+        editor.write_text('#!/bin/sh\nset -e\ntouch -r "$1" "$1.time"\nprintf "Edit this member.\\n" > "$1"\ntouch -r "$1.time" "$1"\n')
         editor.chmod(0o755)
         originals = {path: path.read_bytes() for path in (archive, encrypted)}
         keymap = (config / "keymap.toml").read_text()
@@ -411,7 +411,7 @@ def run():
             keys("M-s")
             wait(lambda: "[UNSAVED" not in screen(), "The edited member was not saved")
             with ZipFile(editable) as saved:
-                assert saved.read("two.txt") == b"Keep this member.\nEdited in the editor.\n"
+                assert saved.read("two.txt") == b"Edit this member.\n"
 
             keys("F5")
             wait(lambda: "additional.txt" in screen().splitlines()[-1], "Creation input was not selected")
@@ -451,7 +451,7 @@ def run():
             wait(lambda: "Split volume size" in screen(), "Volume prompt is missing")
             keys("Enter")
             copy = data / "editable-copy.zip"
-            wait(lambda: copy.exists(), "Save As failed")
+            wait(lambda: copy.exists() and copy.name in screen().splitlines()[-1], "Save As did not reveal the new archive")
             with ZipFile(copy) as saved, ZipFile(editable) as original:
                 files = lambda archive: {n: archive.read(n) for n in archive.namelist() if not n.endswith("/")}
                 assert files(saved) == files(original)

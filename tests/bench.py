@@ -152,8 +152,12 @@ with tempfile.TemporaryDirectory(prefix='zippity-bench-') as temporary:
         env = {**os.environ, 'YAZI_CONFIG_HOME': str(config), 'XDG_CACHE_HOME': str(root / 'yazi-cache'),
             'XDG_STATE_HOME': str(root / 'yazi-state'), 'PATH': f'{BINARY.parent}{os.pathsep}{os.environ["PATH"]}'}
 
+        # The previous server can still be shutting down when the next run starts.
+        socket = f'zippity-bench-{os.getpid()}-{time.monotonic_ns()}'
+
         def tmux(*args):
-            return subprocess.run(['tmux', '-L', 'zippity-bench', *args], env=env, capture_output=True, text=True)
+            return subprocess.run(['tmux', '-L', socket, *args], env=env, capture_output=True, text=True,
+                check=args[0] != 'kill-server')
 
         def screen():
             return tmux('capture-pane', '-pt', 'bench').stdout

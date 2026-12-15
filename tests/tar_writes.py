@@ -129,6 +129,16 @@ with tempfile.TemporaryDirectory() as temporary:
         index = call('list', archive=str(archive))
         assert content(archive, index['source']['revision'], index['entries'][0]['path']) == b'a file named -\n', format
 
+    # The payload of a single compressed file is never a Finder metadata folder.
+    payload = root / '__MACOSX'
+    payload.write_bytes(b'ordinary data')
+    for format in ('gz', 'xz'):
+        archive = root / ('__MACOSX.' + format)
+        call('create', sources=[str(payload)], destination=str(archive), format=format, options={})
+        index = call('list', archive=str(archive))
+        (entry,) = index['entries']
+        assert content(archive, index['source']['revision'], entry['path']) == payload.read_bytes()
+
     # Save As writes any readable archive into a tar, and formats without a writer are refused.
     index = call('list', archive=str(root / 'made.tar'))
     result = call('convert', archive=str(root / 'made.tar'), revision=index['source']['revision'],
