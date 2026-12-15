@@ -457,8 +457,9 @@ end
 local function ensure(archive)
 	local real, resolve_err = require(".actions"):resolve(api, archive)
 	if not real then return nil, resolve_err end
-	-- Another caller's listing gets the time a listing may take, and a little more.
-	for _ = 1, 20 * ((option("listing_timeout") or 60) + 5) do
+	-- Another caller's listing gets the time a listing may take, and a little more. A
+	-- compressed tar is not held to a shorter time, so the wait is never shorter either.
+	for _ = 1, 20 * (math.max(option("listing_timeout") or 60, 60) + 5) do
 		local record = info(archive)
 		if record and fresh(record) then
 			return record
