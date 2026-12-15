@@ -295,6 +295,16 @@ def run():
                 for path in (data / "tagged-dir", data / "tagged-dir/t.txt"):
                     wait(lambda path=path: tagged(path), f"{path.name} did not get its Finder tags")
 
+            # Alt-o asks for a folder, makes it, and unpacks the hovered archive into it.
+            keys("M-o")
+            wait(lambda: "Extract into folder" in screen(), "The destination prompt is missing")
+            keys("C-u")
+            tmux("send-keys", "-t", "smoke", "-l", str(out / "chosen/deep"))
+            keys("Enter")
+            wait(lambda: (out / "chosen/deep/tagged-dir/t.txt").exists(), "Extraction into a chosen folder failed", timeout=60)
+            idle("Extracting into a chosen folder did not finish")
+            assert not (data / "tagged-dir_1").exists(), "The archive was also extracted beside itself"
+
             keys("F8")
             wait(lambda: "example.zip" in screen(), "Archive was not selected")
             keys("l")
