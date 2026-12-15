@@ -258,9 +258,12 @@ end)
 
 local preview_path = ya.sync(function(state, root, member)
 	state.preview_sequence = (state.preview_sequence or 0) + 1
-	-- The member's extensions let a nested archive or a previewer recognize the copy.
+	-- The member's extensions let a nested archive or a previewer recognize the copy. If
+	-- they hold more than a file name should, the last one alone still tells an ARC or a
+	-- self-extracting StuffIt archive, which only the name tells.
 	local suffix = (member:match("[^/]*$") or ""):match("^[^.]*(%..*)$") or ""
-	if #suffix > 32 or suffix:find("[^%w._-]") then suffix = "" end
+	if #suffix > 32 or suffix:find("[^%w._-]") then suffix = suffix:match("%.%w+$") or "" end
+	if #suffix > 32 then suffix = "" end
 	return root .. "/member-" .. state.preview_sequence .. suffix
 end)
 

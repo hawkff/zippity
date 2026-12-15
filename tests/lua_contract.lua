@@ -142,6 +142,10 @@ local concurrent = plugin:materialize(member("notes.txt"), true)
 assert(targets[1] ~= targets[2], "Concurrent previews must have separate extraction destinations")
 assert(concurrent == nested and concurrent == state.archives[archive].entries["notes.txt"].backing)
 assert(not cached[targets[1]] and cached[targets[2]], "Keep only the published member cache")
+-- A name with a space keeps its last extension in the copy, which tells an ARC archive.
+state.archives[archive].entries["backup.old copy.arc"] = { size = 1 }
+plugin.extract = function(_, job) targets[#targets + 1] = job.to; cached[job.to] = { len = 1 }; return 1 end
+assert(plugin:materialize(member("backup.old copy.arc"), true) and targets[#targets]:match("/member%-%d+%.arc$"), targets[#targets])
 plugin.extract = extract
 cx.active.current.cwd = Url("/files")
 
