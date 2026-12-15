@@ -256,7 +256,8 @@ for _, nightly in ipairs { false, true } do
 	end
 end
 
--- An extraction shows the share of bytes written in the header and clears it at the end.
+-- An extraction shows the share of bytes written in the header and clears it at the end,
+-- beside the label of an operation that runs at the same time.
 local header, shares = nil, {}
 Header = { RIGHT = 1, children_add = function(_, child) header = child end }
 ui.render = function() end
@@ -272,14 +273,14 @@ ui.Style = function()
 end
 copy_lines = { { bytes = 50 }, { bytes = 50 }, { done = 100 } }
 on_copy_line = function() shares[#shares + 1] = header().text end
-state = { archives = { [shapes] = { source = { archive = shapes, revision = "fixture", volumes = {} }, stamps = {},
-	preview_limit = 1, children = { [""] = { "big.bin" } },
+state = { running = { [99] = " [VERIFY] " }, archives = { [shapes] = { source = { archive = shapes, revision = "fixture", volumes = {} },
+	stamps = {}, preview_limit = 1, children = { [""] = { "big.bin" } },
 	entries = { [""] = { path = "", directory = true, size = 0 }, ["big.bin"] = { path = "big.bin", size = 100 } } } } }
 fs = { stat = function() end }
 dofile("zippity.yazi/main.lua"):unpack({ { source = node("big.bin"),
 	target = { path = "/out/big.bin", name = "big.bin", stem = "big", ext = "bin", parent = { path = "/out" } } } }, false)
-assert(table.concat(shares, "|") == " [EXTRACT 0%] | [EXTRACT 50%] | [EXTRACT 99%] ", table.concat(shares, "|"))
-assert(header() == "", "The header clears when the extraction ends")
+assert(table.concat(shares, "|") == " [EXTRACT 0%]  [VERIFY] | [EXTRACT 50%]  [VERIFY] | [EXTRACT 99%]  [VERIFY] ", table.concat(shares, "|"))
+assert(header().text == " [VERIFY] ", "The extraction's label goes when it ends, and the other stays")
 
 -- A loader that Yazi cancels never stores its listing, so its claim lapses and the next
 -- caller lists the archive itself.

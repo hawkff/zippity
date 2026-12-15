@@ -283,16 +283,27 @@ local clear_session = ya.sync(function(state)
 end)
 
 -- Shows a running operation at the right of the header, with its share done when that
--- is known. Without a label the operation is over.
-local progress = ya.sync(function(state, label, share)
-	state.progress = label and (" [" .. label .. (share and " " .. share .. "%" or "") .. "] ")
+-- is known, and returns the number to name it by afterwards. Without a label the
+-- operation is over. Operations that run together each keep their own label.
+local progress = ya.sync(function(state, id, label, share)
+	state.running = state.running or {}
+	if not id then
+		state.operations = (state.operations or 0) + 1
+		id = state.operations
+	end
+	state.running[id] = label and (" [" .. label .. (share and " " .. share .. "%" or "") .. "] ")
 	if not state.progress_shown then
 		state.progress_shown = true
 		Header:children_add(function()
-			return state.progress and ui.Line(state.progress):style(ui.Style():fg("cyan")) or ""
+			local ids, labels = {}, {}
+			for running in pairs(state.running) do ids[#ids + 1] = running end
+			table.sort(ids)
+			for i, running in ipairs(ids) do labels[i] = state.running[running] end
+			return #labels > 0 and ui.Line(table.concat(labels)):style(ui.Style():fg("cyan")) or ""
 		end, 400, Header.RIGHT)
 	end
 	ui.render()
+	return id
 end)
 
 local function failure(kind, message)
@@ -1000,8 +1011,9 @@ function M:unpack(targets, force)
 		end
 		return visit(item.entry, source, target, false)
 	end
+	local shown
 	local function stop(err)
-		progress()
+		if shown then progress(shown) end
 		ya.emit("refresh", {})
 		notify(failure("extract", tostring(err) .. ". Extraction stopped; earlier copies remain"))
 	end
@@ -1011,18 +1023,23 @@ function M:unpack(targets, force)
 		if not ok then return stop(err) end
 	end
 	-- The header shows the share of bytes written. A retried pass writes its bytes again,
-	-- and a member of unknown size has no share, so the share stops short of the whole.
-	local total, written, shown = 0, 0, nil
-	for _, batch in ipairs(order) do total = total + batch.size end
+	-- so the share stops short of the whole. A member of unknown size leaves no whole to
+	-- take a share of.
+	local total, written, share = 0, 0, 0
+	for _, batch in ipairs(order) do
+		total = total + batch.size
+		if batch.unknown then share = nil end
+	end
+	if total == 0 then share = nil end
 	local function advance(bytes)
 		written = written + bytes
-		local share = total > 0 and math.min(99, math.floor(written * 100 / total)) or nil
-		if share ~= shown then
-			shown = share
-			progress("EXTRACT", share)
+		local now = share and math.min(99, math.floor(written * 100 / total))
+		if now ~= share then
+			share = now
+			progress(shown, "EXTRACT", share)
 		end
 	end
-	progress("EXTRACT", total > 0 and 0 or nil)
+	shown = progress(nil, "EXTRACT", share)
 	-- The helper copies what it can verify and reports damaged members, members lost
 	-- after damage in their solid stream, and partial copies.
 	local damaged, lost, partial, outside = {}, {}, 0, 0
@@ -1044,7 +1061,7 @@ function M:unpack(targets, force)
 			if report.done ~= expected and not batch.unknown then return stop(fs_error(failure("io", "Extraction did not complete"))) end
 		end
 	end
-	progress()
+	progress(shown)
 	ya.emit("refresh", {})
 	local links = outside > 0 and string.format(". Skipped %d %s pointing outside the destination", outside, outside == 1 and "link" or "links") or ""
 	if #damaged + #lost > 0 then

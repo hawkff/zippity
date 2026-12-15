@@ -40,9 +40,9 @@ local function archive_at(api)
 end
 -- Runs a helper request that can take a while under a label in the header.
 local function working(api, label, request)
-	api.progress(label)
+	local shown = api.progress(nil, label)
 	local result, err = api.rpc(request)
-	api.progress()
+	api.progress(shown)
 	return result, err
 end
 local function load(api, archive)
