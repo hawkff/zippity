@@ -197,10 +197,10 @@ and editing them needs `rar`.
 
 ### From a release
 
-Each [release](https://github.com/hawkff/zippity/releases) has a bundle for macOS on
-Apple Silicon and one for Linux on x86_64, whose helper is a static binary that runs on
-any distribution. A bundle holds the helper, the plugin, the example configuration, and
-an `INSTALL.md`.
+Download the [release](https://github.com/hawkff/zippity/releases) for macOS on
+Apple Silicon or Linux on x86_64 or ARM64. Both Linux bundles use static musl
+binaries. Each bundle includes the helper, the plugin, example configuration
+files, and an `INSTALL.md`.
 
 Download your bundle and `SHA256SUMS` into one folder, then check the download. On macOS,
 use [`shasum`](https://perldoc.perl.org/shasum):
