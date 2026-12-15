@@ -7,4 +7,5 @@ prepend_previewers = [
 ]
 prepend_spotters = [
   { url = "zippity://*", run = "zippity" },
+  { url = "zippity://*/", run = "zippity" },
 ]
