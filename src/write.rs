@@ -139,12 +139,17 @@ fn method_value(format: Format, options: &Options) -> Result<String> {
     Ok(value)
 }
 
-pub fn rar_available() -> bool {
+/// Whether PATH holds an executable `program`.
+fn available(program: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|paths| {
         std::env::split_paths(&paths).any(|path| {
-            fs::metadata(path.join("rar")).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
+            fs::metadata(path.join(program)).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
         })
     })
+}
+
+pub fn rar_available() -> bool {
+    available("rar")
 }
 
 fn normal_compression() -> u8 {
@@ -541,6 +546,30 @@ fn options(
             "Compression level must be 0, 1, 3, 5, 7, or 9",
         ));
     }
+    // tar, alone or compressed, and single compressed files take a level and nothing else.
+    if !matches!(format, Format::Zip | Format::SevenZip | Format::Rar) {
+        if password.is_some() || options.encrypt_headers || options.zip_crypto {
+            return Err(Error::new(
+                "request",
+                "tar and single compressed files cannot be encrypted",
+            ));
+        }
+        if options.volume_bytes.is_some()
+            || options.method.is_some()
+            || options.dictionary.is_some()
+            || options.word_size.is_some()
+            || options.solid.is_some()
+        {
+            return Err(Error::new(
+                "request",
+                "tar and single compressed files take only a compression level",
+            ));
+        }
+        if format.single_file() && format != Format::Zstd {
+            command.arg(format!("-mx={}", options.level));
+        }
+        return Ok(());
+    }
     if options.zip_crypto && format != Format::Zip {
         return Err(Error::new("request", "ZipCrypto is only available for ZIP"));
     }
@@ -643,6 +672,53 @@ fn shape(entry: &Entry, encrypted: bool) -> (bool, u64, bool, Option<String>) {
     (entry.directory, entry.size, encrypted, entry.link.clone())
 }
 
+/// The file extension of an archive written in `format`.
+fn extension(format: Format) -> &'static str {
+    match format {
+        Format::Zip => "zip",
+        Format::SevenZip => "7z",
+        Format::Rar => "rar",
+        Format::Tar => "tar",
+        Format::TarGzip => "tar.gz",
+        Format::TarBzip2 => "tar.bz2",
+        Format::TarXz => "tar.xz",
+        Format::TarZstd => "tar.zst",
+        Format::Gzip => "gz",
+        Format::Bzip2 => "bz2",
+        Format::Xz => "xz",
+        _ => "zst",
+    }
+}
+
+/// The command that compresses `input`, or without one its standard input, into `output`
+/// for a compressed tar or a single compressed file. 7zz cannot write zstd, so zstd does.
+fn compressor(format: Format, level: u8, output: &Path, input: Option<&Path>) -> Command {
+    if matches!(format, Format::TarZstd | Format::Zstd) {
+        let level = match level {
+            0 | 1 => 1,
+            3 => 2,
+            5 => 3,
+            7 => 12,
+            _ => 19,
+        };
+        let mut command = Command::new("zstd");
+        command.arg("-q").arg(format!("-{level}")).arg("-o");
+        command.arg(output);
+        if let Some(input) = input {
+            command.arg("--").arg(input);
+        }
+        return command;
+    }
+    let mut command = base_command(format, "a");
+    let kind = format.compression().expect("compressed format");
+    command.arg(format!("-t{kind}")).arg(format!("-mx={level}"));
+    match input {
+        Some(input) => command.arg(output).arg(input),
+        None => command.arg("-si").arg(output),
+    };
+    command
+}
+
 fn base_command(format: Format, action: &str) -> Command {
     let mut command = Command::new(if format == Format::Rar { "rar" } else { "7zz" });
     command.arg(action).env("TZ", "UTC");
@@ -743,6 +819,15 @@ fn add_staged(
     settings: &Options,
     password: Option<&str>,
 ) -> Result<()> {
+    // zstd takes its one input by its full path: it would read a file named `-` as its
+    // standard input.
+    if format == Format::Zstd {
+        let input = inputs.join(&names[0]);
+        return run(
+            compressor(format, settings.level, archive, Some(&input)),
+            password,
+        );
+    }
     let list = tempfile::NamedTempFile::new_in(inputs.parent().expect("staging parent"))?;
     // 7zz and rar trim each line of a list and drop one pair of quotes around it, so every
     // name goes in quotes and keeps its own leading and trailing spaces and quotes.
@@ -753,17 +838,27 @@ fn add_staged(
     // Staged links are stored as links.
     command.arg(if format == Format::Rar { "-ol" } else { "-snl" });
     if format != Format::Rar {
-        command.arg(if format == Format::Zip {
-            "-tzip"
-        } else {
-            "-t7z"
+        command.arg(match format {
+            Format::Zip => "-tzip",
+            Format::SevenZip => "-t7z",
+            Format::Gzip => "-tgzip",
+            Format::Bzip2 => "-tbzip2",
+            Format::Xz => "-txz",
+            _ => "-ttar",
         });
         command.arg("-scsUTF-8");
     }
-    command
-        .current_dir(inputs)
-        .arg(archive)
-        .arg(format!("@{}", list.path().display()));
+    command.current_dir(inputs);
+    let listed = format!("@{}", list.path().display());
+    if format.compressed_tar() {
+        // The tar goes to its compressor as a stream, so it never takes space of its own.
+        command.args(["-an", "-so"]).arg(listed);
+        let pipeline = vec![command, compressor(format, settings.level, archive, None)];
+        let (limit, hour) = (16 * 1024 * 1024, Duration::from_secs(3600));
+        process::run(pipeline, "", &mut std::io::sink(), limit, hour, false)?;
+        return Ok(());
+    }
+    command.arg(archive).arg(listed);
     run(command, password)
 }
 
@@ -846,15 +941,25 @@ fn preflight(
     settings: &Options,
     password: Option<&str>,
 ) -> Result<PathBuf> {
-    if !matches!(format, Format::Zip | Format::SevenZip | Format::Rar) {
+    let writable = matches!(
+        format,
+        Format::Zip | Format::SevenZip | Format::Rar | Format::Tar
+    ) || matches!(format.compression(), Some("gzip" | "bzip2" | "xz" | "zstd"));
+    if !writable {
         return Err(Error::new(
             "unsupported",
-            "Creation supports ZIP, 7z, and optional RAR",
+            "Creation supports ZIP, 7z, RAR, tar, and gz, bz2, xz, or zst compression",
         ));
     }
     process::password_input(password)?;
     // options() validates as it builds; this command is discarded.
     options(&mut Command::new("7zz"), format, settings, password)?;
+    if format.compression() == Some("zstd") && !available("zstd") {
+        return Err(Error::new(
+            "dependency",
+            "zstd is required to write zst files",
+        ));
+    }
     if fs::symlink_metadata(destination).is_ok() {
         return Err(Error::new("exists", "Archive destination already exists"));
     }
@@ -891,6 +996,16 @@ pub fn create(
     if changes.is_empty() {
         return Err(Error::new("request", "Select at least one archive input"));
     }
+    if format.single_file() {
+        let alone = matches!(changes.as_slice(), [Change::Put { source, .. }]
+            if fs::symlink_metadata(source).is_ok_and(|meta| meta.is_file()));
+        if !alone {
+            return Err(Error::new(
+                "request",
+                "A gz, bz2, xz, or zst file holds one file; choose a tar format for more",
+            ));
+        }
+    }
     if let Some(size) = settings.volume_bytes {
         let total: u128 = changes
             .iter()
@@ -911,14 +1026,14 @@ pub fn create(
     }
     let temporary = private_directory(&parent)?;
     let (_staging, inputs) = input_staging(temporary.path())?;
-    let (_directories, names) = prepare_inputs(changes.iter(), &inputs)?;
+    let (_directories, mut names) = prepare_inputs(changes.iter(), &inputs)?;
+    // A single compressed file has no room for the Finder metadata of its one member.
+    if format.single_file() {
+        names.truncate(1);
+    }
     let output = temporary.path().join("output");
     fs::create_dir(&output)?;
-    let extension = match format {
-        Format::Zip => "zip",
-        Format::SevenZip => "7z",
-        _ => "rar",
-    };
+    let extension = extension(format);
     let mut filename = format!("archive.{extension}");
     // Volumes take their directory's name, so backup.7z.parts holds backup.7z.001.
     if settings.volume_bytes.is_some()
@@ -968,7 +1083,38 @@ pub fn create(
         .iter()
         .map(|entry| (entry.path.clone(), shape(entry, entry.encrypted)))
         .collect();
-    if actual != expected || index.hidden != hidden {
+    // A single compressed file lists its member under a name of its own, so the size
+    // decides. gzip stores it in 32 bits. bzip2 and zstd listings give none, so their
+    // decompressed bytes are counted. A compressed file that holds a tar lists the tar's
+    // members instead.
+    let same = if format.single_file() {
+        let size = inputs[0].size;
+        let bits = if format == Format::Gzip {
+            u64::from(u32::MAX)
+        } else {
+            u64::MAX
+        };
+        index.source.format.compressed_tar()
+            || match index.entries.as_slice() {
+                [entry] if entry.directory => false,
+                [entry] if entry.unknown_size => {
+                    let count = engine::run(
+                        &index.source,
+                        &[""],
+                        None,
+                        &mut std::io::sink(),
+                        size,
+                        false,
+                    );
+                    count.is_ok_and(|count| count == size)
+                }
+                [entry] => entry.size == size & bits,
+                _ => false,
+            }
+    } else {
+        actual == expected && index.hidden == hidden
+    };
+    if !same {
         return Err(Error::new(
             "archive",
             "Created archive does not match the selected inputs",
@@ -1131,9 +1277,47 @@ fn rar_literal<'a>(format: Format, mut names: impl Iterator<Item = &'a str>) -> 
     Ok(())
 }
 
+/// Gives each member that `working` stores under the first name of a pair the second.
+fn rename(
+    working: &Path,
+    format: Format,
+    pairs: &[(String, String)],
+    password: Option<&str>,
+) -> Result<()> {
+    let names = pairs
+        .iter()
+        .flat_map(|(old, new)| [old.as_str(), new.as_str()]);
+    rar_literal(format, names)?;
+    let lengths = pairs.iter().map(|(old, new)| old.len() + new.len());
+    for range in process::argument_groups(lengths) {
+        let mut command = base_command(format, "rn");
+        command.arg("--").arg(working);
+        for (old, new) in &pairs[range] {
+            command.arg(old).arg(new);
+        }
+        run(command, password)?;
+    }
+    Ok(())
+}
+
+/// The members among `names` that are stored with a leading `./`, as tar often writes
+/// them, each with its plain name. 7zz finds such a member to rename it or to extract it,
+/// but neither to delete it nor to replace it.
+fn dotted<'a>(names: impl Iterator<Item = &'a str>) -> Vec<(String, String)> {
+    names
+        .filter(|name| name.starts_with("./"))
+        .map(|name| (name.to_owned(), name.trim_start_matches("./").to_owned()))
+        .collect()
+}
+
 /// Deletes the members that `working` stores as `names`.
 fn delete(working: &Path, format: Format, names: &[&str], password: Option<&str>) -> Result<()> {
     rar_literal(format, names.iter().copied())?;
+    rename(working, format, &dotted(names.iter().copied()), password)?;
+    let names: Vec<&str> = names
+        .iter()
+        .map(|name| name.trim_start_matches("./"))
+        .collect();
     for range in process::argument_groups(names.iter().map(|name| name.len())) {
         let names = &names[range];
         let mut command = base_command(format, "d");
@@ -1167,15 +1351,25 @@ pub fn apply(
             "Archive changed; discard or rebase the pending edits",
         ));
     }
-    if index.source.volumes.len() != 1
-        || !matches!(
-            index.source.format,
-            Format::Zip | Format::SevenZip | Format::Rar
-        )
-    {
+    // A compressed tar is edited as the tar it holds and compressed again at the end.
+    let packed = index.source.format.compressed_tar();
+    let format = if packed {
+        Format::Tar
+    } else {
+        index.source.format
+    };
+    let editable = matches!(
+        format,
+        Format::Zip | Format::SevenZip | Format::Rar | Format::Tar
+    ) && (!packed
+        || matches!(
+            index.source.format.compression(),
+            Some("gzip" | "bzip2" | "xz" | "zstd")
+        ));
+    if index.source.volumes.len() != 1 || !editable {
         return Err(Error::new(
             "unsupported",
-            "Only single-volume ZIP, 7z, and RAR archives can be edited",
+            "Only single-volume ZIP, 7z, RAR, and tar archives can be edited",
         ));
     }
     // A save would carry members the plan cannot see.
@@ -1194,7 +1388,7 @@ pub fn apply(
         Err(err) if err.kind == "password" => true,
         Err(err) => return Err(err),
     };
-    if index.source.format == Format::Rar {
+    if format == Format::Rar {
         for change in changes {
             let paths: Vec<&str> = match change {
                 Change::Delete { path } => vec![path],
@@ -1216,12 +1410,28 @@ pub fn apply(
         .parent()
         .expect("absolute archive parent");
     let temporary = private_directory(parent)?;
-    let working = temporary.path().join(match index.source.format {
-        Format::Zip => "archive.zip",
-        Format::SevenZip => "archive.7z",
-        _ => "archive.rar",
-    });
-    fs::copy(&index.source.archive, &working)?;
+    let working = temporary
+        .path()
+        .join(format!("archive.{}", extension(format)));
+    if packed {
+        // Nothing else bounds the tar, so it may not outgrow the free space beside it.
+        let space = rustix::fs::statvfs(temporary.path()).map_err(std::io::Error::from)?;
+        let unpacker = index
+            .source
+            .format
+            .decompressor(&index.source.archive, false)
+            .expect("compressed tar");
+        process::run(
+            vec![unpacker],
+            "",
+            &mut fs::File::create(&working)?,
+            space.f_bavail.saturating_mul(space.f_frsize),
+            Duration::from_secs(3600),
+            false,
+        )?;
+    } else {
+        fs::copy(&index.source.archive, &working)?;
+    }
     let encrypted = encrypted_headers || index.entries.iter().any(|e| e.encrypted);
     if encrypted && password.is_none() {
         return Err(Error::new(
@@ -1241,6 +1451,10 @@ pub fn apply(
     };
     let write_password = if encrypted { password } else { None };
     let mut finder_seen = !index.metadata.is_empty();
+    let prefixed = index
+        .entries
+        .iter()
+        .any(|entry| entry.original_path.starts_with("./"));
     // Consecutive additions share one backend pass, and so do consecutive deletions.
     for batch in changes.chunk_by(|a, b| {
         std::mem::discriminant(a) == std::mem::discriminant(b)
@@ -1256,28 +1470,28 @@ pub fn apply(
                     (path, change)
                 })
                 .collect();
-            // A replaced member's Finder metadata goes with its old data.
-            if finder_seen {
+            if finder_seen || prefixed {
                 let current = engine::list(&working, password)?;
+                // A replaced member's Finder metadata goes with its old data.
                 let stale: Vec<&str> = inputs
                     .keys()
                     .flat_map(|path| companions(&current, path, false))
                     .filter(|entry| !entry.directory)
                     .map(|entry| entry.original_path.as_str())
                     .collect();
-                delete(&working, index.source.format, &stale, password)?;
+                delete(&working, format, &stale, password)?;
+                // 7zz would add a member beside one stored under its name with a leading
+                // `./`, so that one first gets the plain name, and the addition replaces it.
+                let stored = inputs
+                    .keys()
+                    .filter_map(|path| engine::lookup(&current, path.as_str()))
+                    .map(|entry| entry.original_path.as_str());
+                rename(&working, format, &dotted(stored), password)?;
             }
             let (_staging, staged) = input_staging(temporary.path())?;
             let (_directories, names) = prepare_inputs(inputs.into_values(), &staged)?;
             finder_seen |= names.iter().any(|name| name.starts_with("__MACOSX/"));
-            add_staged(
-                &working,
-                index.source.format,
-                &staged,
-                &names,
-                &settings,
-                write_password,
-            )?;
+            add_staged(&working, format, &staged, &names, &settings, write_password)?;
             for change in batch {
                 validate_input(change)?;
             }
@@ -1327,19 +1541,7 @@ pub fn apply(
                     listing::companion(&moved, style),
                 ));
             }
-            let names = pairs
-                .iter()
-                .flat_map(|(old, new)| [old.as_str(), new.as_str()]);
-            rar_literal(index.source.format, names)?;
-            let lengths = pairs.iter().map(|(old, new)| old.len() + new.len());
-            for range in process::argument_groups(lengths) {
-                let mut command = base_command(index.source.format, "rn");
-                command.arg("--").arg(&working);
-                for (old, new) in &pairs[range] {
-                    command.arg(old).arg(new);
-                }
-                run(command, password)?;
-            }
+            rename(&working, format, &pairs, password)?;
             continue;
         }
         let mut names = Vec::new();
@@ -1356,8 +1558,18 @@ pub fn apply(
                     .map(|entry| entry.original_path.as_str()),
             );
         }
-        delete(&working, index.source.format, &names, password)?;
+        delete(&working, format, &names, password)?;
     }
+    let working = if packed {
+        let level = settings.level;
+        let name = format!("archive.{}", extension(index.source.format));
+        let compressed = temporary.path().join(name);
+        let command = compressor(index.source.format, level, &compressed, Some(&working));
+        run(command, None)?;
+        compressed
+    } else {
+        working
+    };
     let checked = engine::list(&working, password)?;
     engine::verify(&working, &checked.source.revision, password)?;
     let actual: BTreeMap<_, _> = checked

@@ -9,6 +9,7 @@ luac -p zippity.yazi/actions.lua
 lua tests/lua_contract.lua
 python3 tests/formats.py
 python3 tests/writes.py
+python3 tests/tar_writes.py
 python3 tests/reader.py
 python3 tests/cancel_copy.py
 python3 tests/salvage.py

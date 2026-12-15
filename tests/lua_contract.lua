@@ -183,6 +183,15 @@ actions:entry({
 	notify = function() end,
 }, "add")
 assert(staged.op == "stage" and staged.prefix == "", "Additions from outside an archive belong at its root")
+-- Quick compression of several items turns a format that holds one file into its tar.
+local quick
+actions:entry({
+	selection = function() return { Url("/files/a.txt"), Url("/files/b.txt") }, Url("/files") end,
+	setting = function(key) return key == "last_format" and "gz" or nil end,
+	progress = function() end,
+	rpc = function(request) quick = request; return { path = "/files/archive.tar.gz" } end,
+}, "quick")
+assert(quick.op == "create" and quick.format == "tar.gz", quick.format)
 for name, stem in pairs {
 	["photos.zip"] = "photos", ["backup.tar.gz"] = "backup", ["logs.TAR.Z"] = "logs", ["disk.7z.001"] = "disk",
 	["my.backup.part1.rar"] = "my.backup", ["my.backup.z01"] = "my.backup", [".hidden.zip"] = ".hidden", ["README"] = "README",

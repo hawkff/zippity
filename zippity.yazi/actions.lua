@@ -1,4 +1,6 @@
 local A = {}
+-- Archives whose members an edit session can change.
+local EDITABLE = { zip = true, ["7z"] = true, rar = true, tar = true, ["tar.gz"] = true, ["tar.bz2"] = true, ["tar.xz"] = true, ["tar.zst"] = true }
 
 local state_get = ya.sync(function(state, section, key)
 	local values = state[section] or {}
@@ -211,8 +213,8 @@ function A:edit(api, archive)
 	local record, err = load(api, archive)
 	if not record then return api.notify(err) end
 	local format = record.source.format
-	if #record.source.volumes ~= 1 or (format ~= "zip" and format ~= "7z" and format ~= "rar") then
-		return api.notify(fail("Editing supports single-volume ZIP, 7z, and optional RAR archives"))
+	if #record.source.volumes ~= 1 or not EDITABLE[format] then
+		return api.notify(fail("Editing supports single-volume ZIP, 7z, RAR, and tar archives"))
 	end
 	if (record.hidden or 0) > 0 then
 		return api.notify(fail("Archives with hidden members, such as links, cannot be edited"))
@@ -298,12 +300,28 @@ function A:search(api, archive)
 	end
 end
 
+-- The formats a new archive can have: key, description, and name. The last four hold one
+-- file and are offered for one.
+local WRITERS = {
+	{ "z", "ZIP", "zip" }, { "7", "7z", "7z" }, { "r", "RAR, requires separately installed rar", "rar" },
+	{ "t", "tar without compression", "tar" }, { "g", "tar.gz", "tar.gz" }, { "x", "tar.xz", "tar.xz" },
+	{ "s", "tar.zst, requires zstd", "tar.zst" }, { "b", "tar.bz2", "tar.bz2" },
+	{ "G", "gz of this one file", "gz", true }, { "X", "xz of this one file", "xz", true },
+	{ "S", "zst of this one file, requires zstd", "zst", true }, { "B", "bz2 of this one file", "bz2", true },
+}
+
 -- Asks for a new archive's format, destination, compression, encryption, and volumes.
--- `default` names the destination for a format. Returns nil when cancelled or refused.
-local function ask(api, default)
-	local format = ya.which { cands = { { on = "z", desc = "ZIP" }, { on = "7", desc = "7z" }, { on = "r", desc = "RAR, requires separately installed rar" } } }
+-- `default` names the destination for a format, and `alone` says that the input is one
+-- file. Returns nil when cancelled or refused.
+local function ask(api, default, alone)
+	local cands, formats = {}, {}
+	for _, writer in ipairs(WRITERS) do
+		if alone or not writer[4] then
+			cands[#cands + 1], formats[#formats + 1] = { on = writer[1], desc = writer[2] }, writer[3]
+		end
+	end
+	local format = formats[ya.which { cands = cands } or 0]
 	if not format then return end
-	format = ({ "zip", "7z", "rar" })[format]
 	if format == "rar" then
 		local writers, err = api.rpc { op = "writers" }
 		if not writers then return api.notify(err) end
@@ -311,13 +329,22 @@ local function ask(api, default)
 	end
 	local destination = input("New archive path", default(format))
 	if not destination then return end
-	-- The last settings for each format are offered again.
-	local key = "compression:" .. format
-	local compression = input("Compression level: 0, 1, 3, 5, 7, 9; then method= dict= word= solid=", api.setting(key) or "5")
-	if not compression then return end
-	local options, compression_err = A:compression(compression)
-	if not options then return api.notify(fail(compression_err)) end
-	api.setting(key, compression, true)
+	-- tar and single compressed files take a level and nothing else: no method, no password,
+	-- and no volumes. The last settings for each format are offered again.
+	local plain = format ~= "zip" and format ~= "7z" and format ~= "rar"
+	local key, options = "compression:" .. format, { level = 5 }
+	if format ~= "tar" then
+		local compression = input("Compression level: 0, 1, 3, 5, 7, 9" .. (plain and "" or "; then method= dict= word= solid="), api.setting(key) or "5")
+		if not compression then return end
+		local compression_err
+		options, compression_err = A:compression(compression)
+		if not options then return api.notify(fail(compression_err)) end
+		api.setting(key, compression, true)
+	end
+	if plain then
+		api.setting("last_format", format, true)
+		return { format = format, destination = destination, options = options }
+	end
 	local encrypt = ya.which { cands = { { on = "n", desc = "No encryption" }, { on = "a", desc = "AES encryption" }, { on = "z", desc = "ZipCrypto, ZIP only" } } }
 	if not encrypt then return end
 	local password
@@ -347,6 +374,12 @@ local function ask(api, default)
 	return { format = format, destination = destination, password = password, options = options }
 end
 
+-- Whether the selection is one file, which a single compressed file can hold.
+local function alone(api, selected)
+	local only = #selected == 1 and api.stat_at(selected[1])
+	return only and not only.is_dir and not only.is_link
+end
+
 -- The selected local inputs as paths, with the selection and the current folder.
 local function inputs(api)
 	local selected, cwd = api.selection()
@@ -360,9 +393,9 @@ local function inputs(api)
 end
 
 function A:create(api)
-	local sources, _, cwd = inputs(api)
+	local sources, selected, cwd = inputs(api)
 	if not sources then return end
-	local choice = ask(api, function(format) return tostring(cwd:join("archive." .. format)) end)
+	local choice = ask(api, function(format) return tostring(cwd:join("archive." .. format)) end, alone(api, selected))
 	if not choice then return end
 	local result, err = working(api, "CREATE", { op = "create", sources = sources, destination = choice.destination,
 		format = choice.format, password = choice.password, options = choice.options })
@@ -378,6 +411,8 @@ function A:quick(api)
 	if not sources then return end
 	local folder = #selected == 1 and selected[1].parent or cwd
 	local format = api.setting("last_format") or "zip"
+	-- A format that holds one file gives way to its tar when the selection is more.
+	if ({ gz = true, bz2 = true, xz = true, zst = true })[format] and not alone(api, selected) then format = "tar." .. format end
 	local options = self:compression(api.setting("compression:" .. format) or "5")
 	local base = #selected == 1 and selected[1].name or "archive"
 	for attempt = 0, 99 do
