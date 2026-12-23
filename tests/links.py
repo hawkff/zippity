@@ -1,19 +1,12 @@
 #!/usr/bin/env python3
 """Symbolic links are kept when their targets stay inside the archive and the destination."""
-import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 
-BINARY = Path(__file__).resolve().parents[1] / 'target/debug/zippity'
-
-
-def call(op, good=True, **values):
-    result = subprocess.run([BINARY], input=json.dumps({'op': op, **values}).encode(), capture_output=True, timeout=90)
-    assert (result.returncode == 0) == good, (op, result.stderr.decode())
-    return json.loads(result.stdout.splitlines()[-1]) if good else json.loads(result.stderr)
+from common import call
 
 
 with tempfile.TemporaryDirectory() as temporary:

@@ -1,5 +1,6 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     io::{Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -15,7 +16,7 @@ use tempfile::TempPath;
 use crate::{
     error::{Error, Result},
     listing::{self, Entry},
-    source::{Format, Source},
+    source::{Format, Source, folder},
 };
 
 const MAX_LISTING_BYTES: u64 = 64 * 1024 * 1024;
@@ -31,6 +32,18 @@ pub struct Index {
     /// Members the listing hides; an archive with any cannot be edited.
     pub hidden: usize,
     pub preview_limit: u64,
+}
+
+impl Index {
+    /// The members and the Finder metadata, for `selections` to look for whole folders in, or
+    /// nothing when a folder's name could also select a member the listing hides, or when no
+    /// name can stand for a folder, as with unar.
+    fn selectable(&self) -> Vec<&Entry> {
+        if self.hidden > 0 || self.source.format == Format::Unar {
+            return Vec::new();
+        }
+        self.entries.iter().chain(&self.metadata).collect()
+    }
 }
 
 pub fn list(archive: &Path, password: Option<&str>) -> Result<Index> {
@@ -109,7 +122,7 @@ fn link_targets(source: &Source, entries: &mut [Entry], password: Option<&str>) 
         })
         .collect();
     let members: Vec<&Entry> = unread.iter().map(|&i| &entries[i]).collect();
-    let targets = small_data(source, &members, password, 64 * 1024 * 1024);
+    let targets = small_data(source, &[], &members, password, 64 * 1024 * 1024);
     for (i, target) in unread.into_iter().zip(targets) {
         if let Some(target) = target {
             entries[i].link = Some(crate::names::target(&target));
@@ -120,9 +133,11 @@ fn link_targets(source: &Source, entries: &mut [Entry], password: Option<&str>) 
 /// The data of each of `members`, in order, or None for one that cannot be read. Each
 /// argument group takes one 7zz pass; a group that fails is read again member by member,
 /// so a locked or damaged member keeps only its own data out. Listed sizes can be made up,
-/// so members past `budget` bytes, in archive order, are not read.
+/// so members past `budget` bytes, in archive order, are not read. `selections` explains
+/// `all`.
 fn small_data(
     source: &Source,
+    all: &[&Entry],
     members: &[&Entry],
     password: Option<&str>,
     budget: u64,
@@ -135,14 +150,10 @@ fn small_data(
         spent <= budget
     });
     let mut data = vec![None; members.len()];
-    let mut read = |group: &[usize]| {
-        let names: Vec<&str> = group
-            .iter()
-            .map(|&i| members[i].original_path.as_str())
-            .collect();
+    let mut read = |names: &[&str], group: &[usize]| {
         let total: u64 = group.iter().map(|&i| members[i].size).sum();
         let mut output = Vec::new();
-        if run(source, &names, password, &mut output, total, false).is_err()
+        if run(source, names, password, &mut output, total, false).is_err()
             || output.len() as u64 != total
         {
             return false;
@@ -155,79 +166,32 @@ fn small_data(
         }
         true
     };
-    let lengths = order.iter().map(|&i| members[i].original_path.len());
-    for range in crate::process::argument_groups(lengths) {
-        let group = &order[range];
-        if !read(group) && group.len() > 1 {
-            for &i in group {
-                read(&[i]);
+    let ordered: Vec<&Entry> = order.iter().map(|&i| members[i]).collect();
+    for (names, chosen) in selections(all, &ordered) {
+        let group: Vec<usize> = chosen.into_iter().map(|at| order[at]).collect();
+        if !read(&names, &group) && group.len() > 1 {
+            for i in group {
+                read(&[&members[i].original_path], &[i]);
             }
         }
     }
     data
 }
 
-/// Every field of an entry, for listings kept in a private member cache; the plugin sees
-/// fewer.
-#[derive(Deserialize, Serialize)]
-#[serde(remote = "Entry")]
-struct EntryDef {
-    path: String,
-    original_path: String,
-    directory: bool,
-    implicit_directory: bool,
-    size: u64,
-    unknown_size: bool,
-    encrypted: bool,
-    modified: Option<f64>,
-    mode: Option<u32>,
-    link: Option<String>,
-    finder: bool,
-    position: usize,
-    crc: Option<u32>,
-    packed: Option<u64>,
-    group: Option<u64>,
-}
-
-#[derive(Deserialize)]
-struct KeptEntry(#[serde(with = "EntryDef")] Entry);
-
 /// A listing kept in a private member cache, for the archive revision it describes and
-/// the encoding its old names were read in.
-#[derive(Deserialize)]
-struct Kept {
+/// the encoding its old names were read in. It borrows the index it is written from.
+#[derive(Deserialize, Serialize)]
+struct Kept<'a> {
     version: u32,
-    archive: PathBuf,
-    revision: String,
-    names: Option<String>,
+    archive: Cow<'a, Path>,
+    revision: Cow<'a, str>,
+    names: Option<Cow<'a, str>>,
     hidden: usize,
-    entries: Vec<KeptEntry>,
-    metadata: Vec<KeptEntry>,
+    entries: Cow<'a, [Entry]>,
+    metadata: Cow<'a, [Entry]>,
 }
 
-/// `Kept` as it is written, borrowing the index rather than copying it.
-#[derive(Serialize)]
-struct KeptOut<'a> {
-    version: u32,
-    archive: &'a Path,
-    revision: &'a str,
-    names: Option<&'a str>,
-    hidden: usize,
-    entries: Vec<KeptRef<'a>>,
-    metadata: Vec<KeptRef<'a>>,
-}
-
-#[derive(Serialize)]
-struct KeptRef<'a>(#[serde(serialize_with = "kept_entry")] &'a Entry);
-
-fn kept_entry<S: serde::Serializer>(
-    entry: &&Entry,
-    serializer: S,
-) -> std::result::Result<S::Ok, S::Error> {
-    EntryDef::serialize(entry, serializer)
-}
-
-const KEPT_VERSION: u32 = 3;
+const KEPT_VERSION: u32 = 4;
 
 /// `list`, reusing the listing kept in the private member cache `cache` while the archive's
 /// revision stays the same. The revision covers each volume's inode, size, and change time,
@@ -250,11 +214,10 @@ pub fn list_cached(archive: &Path, password: Option<&str>, cache: Option<&Path>)
                 && kept.names.as_deref() == crate::names::label()
         });
     if let Some(kept) = kept {
-        let unwrap = |entries: Vec<KeptEntry>| entries.into_iter().map(|entry| entry.0).collect();
         return Ok(Index {
             source,
-            entries: unwrap(kept.entries),
-            metadata: unwrap(kept.metadata),
+            entries: kept.entries.into_owned(),
+            metadata: kept.metadata.into_owned(),
             hidden: kept.hidden,
             preview_limit: MAX_READ_BYTES,
         });
@@ -266,14 +229,14 @@ pub fn list_cached(archive: &Path, password: Option<&str>, cache: Option<&Path>)
 }
 
 fn keep(index: &Index, cache: &Path, path: &Path) -> Result<()> {
-    let kept = KeptOut {
+    let kept = Kept {
         version: KEPT_VERSION,
-        archive: &index.source.archive,
-        revision: &index.source.revision,
-        names: crate::names::label(),
+        archive: Cow::Borrowed(&index.source.archive),
+        revision: Cow::Borrowed(&index.source.revision),
+        names: crate::names::label().map(Cow::Borrowed),
         hidden: index.hidden,
-        entries: index.entries.iter().map(KeptRef).collect(),
-        metadata: index.metadata.iter().map(KeptRef).collect(),
+        entries: Cow::Borrowed(&index.entries),
+        metadata: Cow::Borrowed(&index.metadata),
     };
     let mut file = tempfile::NamedTempFile::new_in(cache)?;
     let mut writer = std::io::BufWriter::new(file.as_file_mut());
@@ -322,15 +285,8 @@ fn xad_listing(text: &str, unnamed: &str) -> Result<listing::Listing> {
             "Folder = {folder}\nSize = {}",
             size.unwrap_or_default()
         );
-        if let Some(date) = item["XADLastModificationDate"]
-            .as_str()
-            .and_then(|date| chrono::DateTime::parse_from_str(date, "%Y-%m-%d %H:%M:%S %z").ok())
-        {
-            let _ = writeln!(
-                records,
-                "Modified = {}",
-                date.naive_utc().format("%Y-%m-%d %H:%M:%S")
-            );
+        if let Some(date) = item["XADLastModificationDate"].as_str() {
+            let _ = writeln!(records, "Modified = {}", date.replace('\n', " "));
         }
         if let Some(mode) = item["XADPosixPermissions"].as_u64() {
             let _ = writeln!(records, "Mode = {}", mode_string(mode));
@@ -386,32 +342,11 @@ fn lz4_listing(path: String) -> listing::Listing {
     listing::Listing {
         entries: vec![Entry {
             path,
-            original_path: String::new(),
-            directory: false,
-            implicit_directory: false,
-            size: 0,
             unknown_size: true,
-            encrypted: false,
-            modified: None,
-            mode: None,
-            link: None,
-            finder: false,
-            position: 0,
-            crc: None,
-            packed: None,
-            group: None,
+            ..Entry::default()
         }],
         hidden: 0,
     }
-}
-
-/// The entry at `path`; `listing::parse` returns entries sorted by path.
-pub(crate) fn lookup<'a>(index: &'a Index, path: &str) -> Option<&'a Entry> {
-    let found = index
-        .entries
-        .binary_search_by(|entry| entry.path.as_str().cmp(path))
-        .ok()?;
-    Some(&index.entries[found])
 }
 
 /// What the properties view tells about a member, about a folder with everything below
@@ -436,14 +371,12 @@ pub fn properties(
     cache: Option<&Path>,
 ) -> Result<Properties> {
     let index = list_cached(archive, password, cache)?;
-    if index.source.revision != revision {
-        return Err(Error::new("changed", "Archive changed; reopen it"));
-    }
+    index.source.expect(revision)?;
     let own = if member.is_empty() {
         None
     } else {
         listing::validate_path(member)?;
-        let own = lookup(&index, member);
+        let own = listing::find(&index.entries, member);
         Some(own.ok_or_else(|| Error::new("missing", "Archive member is missing"))?)
     };
     let inside = |entry: &&Entry| member.is_empty() || crate::write::under(&entry.path, member);
@@ -495,21 +428,10 @@ pub(crate) fn size_unknown() -> Error {
 
 fn member<'a>(index: &'a Index, path: &str, revision: &str) -> Result<&'a Entry> {
     listing::validate_path(path)?;
-    if index.source.revision != revision {
-        return Err(Error::new(
-            "changed",
-            "Archive volumes changed; reopen the archive",
-        ));
-    }
+    index.source.expect(revision)?;
     // Finder metadata is not listed, but Save As copies it.
-    lookup(index, path)
-        .or_else(|| {
-            let found = index
-                .metadata
-                .binary_search_by(|entry| entry.path.as_str().cmp(path))
-                .ok()?;
-            Some(&index.metadata[found])
-        })
+    listing::find(&index.entries, path)
+        .or_else(|| listing::find(&index.metadata, path))
         .filter(|entry| !entry.directory)
         .ok_or_else(|| Error::new("missing", "Archive member is missing or is a directory"))
 }
@@ -668,13 +590,11 @@ pub fn copy_many(
     flags: Flags,
     root: Option<&Path>,
 ) -> Result<Report> {
-    if index.source.revision != revision {
-        return Err(Error::new("changed", "Archive changed; reopen it"));
-    }
+    index.source.expect(revision)?;
     let mut folders = Vec::new();
     for target in directories {
         listing::validate_path(&target.member)?;
-        let folder = lookup(index, &target.member)
+        let folder = listing::find(&index.entries, &target.member)
             .filter(|entry| entry.directory)
             .ok_or_else(|| Error::new("missing", "Archive folder is missing"))?;
         folders.push((target, folder));
@@ -691,15 +611,10 @@ pub fn copy_many(
             links.push((entry, link, target, before));
             continue;
         }
-        let parent = target
-            .destination
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
         // Keep decrypted temporary files and new destinations private.
         let temporary = tempfile::Builder::new()
             .prefix(".zippity-")
-            .tempfile_in(parent)?;
+            .tempfile_in(folder(&target.destination))?;
         let metadata = temporary.as_file().metadata()?;
         pending.push(Pending {
             entry,
@@ -728,23 +643,12 @@ pub fn copy_many(
             copy.entry.group
         }
     };
-    // Without names 7zz writes every member in one pass, and need not match each against
-    // the names, which costs it the square of a folder's size. That output is the
-    // selection's only when the selection is every file the archive holds, each once.
-    let files = index.entries.iter().chain(&index.metadata);
-    let whole = !pending.is_empty()
-        && index.hidden == 0
-        && source.format != Format::Unar
-        && pending.len() == files.filter(|entry| !entry.directory).count()
-        && pending
-            .windows(2)
-            .all(|pair| pair[0].entry.position < pair[1].entry.position);
     let mut states = vec![State::Open; pending.len()];
     let mut open = Vec::new();
-    let lengths = pending.iter().map(|copy| copy.entry.original_path.len());
-    for range in commands_of(lengths, whole) {
-        let members: Vec<usize> = range.collect();
-        let mut rest = pass(source, &pending, &members, password, &mut states, whole)?;
+    let all = index.selectable();
+    let entries: Vec<&Entry> = pending.iter().map(|copy| copy.entry).collect();
+    for (names, members) in selections(&all, &entries) {
+        let mut rest = attempt(source, &pending, &names, &members, password, &mut states)?;
         if let &[only] = rest.as_slice()
             && members.len() == 1
         {
@@ -759,6 +663,8 @@ pub fn copy_many(
         }
         open.extend(rest);
     }
+    // Commands can take turns in the listing order when one of them names a folder.
+    open.sort_unstable();
     // A 7z decoder that fails inside a block writes nothing more for that block
     // (7zExtract.cpp, CFolderOutStream::FlushCorrupted), so whatever follows a short damaged
     // member there is lost without another pass.
@@ -808,7 +714,7 @@ pub fn copy_many(
             if group(&pending[i]).is_some_and(|block| !decoded.insert(block)) {
                 continue;
             }
-            if !pass(source, &pending, &[i], password, &mut states, false)?.is_empty() {
+            if !pass(source, &pending, &[i], password, &mut states)?.is_empty() {
                 partial[i] = pending[i].written()? > 0;
             }
         }
@@ -901,14 +807,11 @@ pub fn copy_many(
                 "Destination changed during extraction",
             ));
         }
-        let parent = target
-            .destination
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
         let temporary = tempfile::Builder::new()
             .prefix(".zippity-")
-            .make_in(parent, |path| std::os::unix::fs::symlink(link, path))?
+            .make_in(folder(&target.destination), |path| {
+                std::os::unix::fs::symlink(link, path)
+            })?
             .into_temp_path();
         publish(temporary, &target.destination, before.is_some())?;
         created.insert(target.destination.clone());
@@ -942,12 +845,7 @@ fn finder_data(
         [listing::Style::Mirrored, listing::Style::Beside]
             .into_iter()
             .find_map(|style| {
-                let path = listing::companion(member, style);
-                let found = index
-                    .metadata
-                    .binary_search_by(|entry| entry.path.as_str().cmp(&path))
-                    .ok()?;
-                Some(&index.metadata[found])
+                listing::find(&index.metadata, &listing::companion(member, style))
                     .filter(|entry| !entry.directory && entry.size <= MAX_FINDER_BYTES)
             })
     };
@@ -959,6 +857,7 @@ fn finder_data(
         .into_iter()
         .zip(small_data(
             &index.source,
+            &index.selectable(),
             &entries,
             password,
             MAX_FINDER_TOTAL,
@@ -999,61 +898,115 @@ fn link_inside(root: &Path, destination: &Path, target: &str, created: &BTreeSet
     })
 }
 
-/// The members each command of a pass takes: all of them when a pass over the `whole`
-/// archive names none, else as many as their names leave room for among the arguments.
-fn commands_of(
-    lengths: impl ExactSizeIterator<Item = usize>,
-    whole: bool,
-) -> Vec<std::ops::Range<usize>> {
-    if whole {
-        std::iter::once(0..lengths.len()).collect()
-    } else {
-        crate::process::argument_groups(lengths)
+/// The commands that extract `members`, which are in listing order: the names each command
+/// takes, and which of the members those select, still in order. 7zz compares every item of
+/// an archive with every name given in the item's folder, so naming the files of a folder
+/// costs it the square of their number. A folder's own name, or none at all for the whole
+/// archive, stands for its files when they are all selected. `all` holds every entry of the
+/// archive to tell that by; without it each member is named.
+fn selections<'a>(all: &[&'a Entry], members: &[&'a Entry]) -> Vec<(Vec<&'a str>, Vec<usize>)> {
+    // The folders a stored path lies in, outermost first; "" is the archive itself. The `.` of
+    // a `./name` is no folder of its own.
+    fn above(path: &str) -> impl Iterator<Item = &str> {
+        let inner = path.match_indices('/').map(|(end, _)| &path[..end]);
+        std::iter::once("").chain(inner.filter(|folder| folder.rsplit('/').next() != Some(".")))
     }
+    // How many files of each folder are not selected. A link counts as one, since 7zz would
+    // write its target into the output, and copies recreate links by themselves.
+    let mut left: HashMap<&str, usize> = HashMap::new();
+    let once = members
+        .windows(2)
+        .all(|pair| pair[0].position < pair[1].position);
+    // One member among several files has no folder to stand for it, so nothing needs counting.
+    let mut files = all.iter().filter(|entry| !entry.directory);
+    if once && files.next().is_some() && (members.len() > 1 || files.next().is_none()) {
+        for entry in all.iter().filter(|entry| !entry.directory) {
+            for folder in above(&entry.original_path) {
+                *left.entry(folder).or_default() += 1;
+            }
+        }
+        for folder in members.iter().flat_map(|entry| above(&entry.original_path)) {
+            *left.get_mut(folder).expect("a listed member") -= 1;
+        }
+    }
+    let (mut names, mut chosen) = (Vec::new(), Vec::<Vec<usize>>::new());
+    let mut known = HashMap::new();
+    for (i, entry) in members.iter().enumerate() {
+        let path = entry.original_path.as_str();
+        let name = above(path)
+            .find(|folder| left.get(folder) == Some(&0))
+            .unwrap_or(path);
+        let at = *known.entry(name).or_insert_with(|| {
+            names.push(name);
+            chosen.push(Vec::new());
+            names.len() - 1
+        });
+        chosen[at].push(i);
+    }
+    crate::process::argument_groups(names.iter().map(|name| name.len()))
+        .into_iter()
+        .map(|range| {
+            let mut members = chosen[range.clone()].concat();
+            members.sort_unstable();
+            (names[range].to_vec(), members)
+        })
+        .collect()
 }
 
-/// One 7zz pass over `members`, in listing order, into their temporary files, split into
-/// commands that fit the argument budget. Members that are the `whole` archive take one
-/// command without names. Marks the members it verifies as copied and returns the others,
-/// still in order.
+/// One pass over `members`, in listing order, each by its own name, in as many commands as
+/// those take. Returns the members it could not verify, still in order.
 fn pass(
     source: &Source,
     pending: &[Pending],
     members: &[usize],
     password: Option<&str>,
     states: &mut [State],
-    whole: bool,
 ) -> Result<Vec<usize>> {
+    let entries: Vec<&Entry> = members.iter().map(|&i| pending[i].entry).collect();
     let mut open = Vec::new();
-    let lengths = members
-        .iter()
-        .map(|&i| pending[i].entry.original_path.len());
-    for range in commands_of(lengths, whole) {
-        let members = &members[range];
-        let copies: Vec<&Pending> = members.iter().map(|&i| &pending[i]).collect();
-        for copy in &copies {
-            // A fresh temporary file is empty already.
-            if copy.touched.load(Ordering::Relaxed) {
-                copy.open()?.set_len(0)?;
+    for (names, chosen) in selections(&[], &entries) {
+        let members: Vec<usize> = chosen.into_iter().map(|at| members[at]).collect();
+        open.extend(attempt(
+            source, pending, &names, &members, password, states,
+        )?);
+    }
+    Ok(open)
+}
+
+/// One 7zz command that writes `members`, which `names` select, into their temporary files.
+/// Marks the members it verifies as copied and returns the others, still in order.
+fn attempt(
+    source: &Source,
+    pending: &[Pending],
+    names: &[&str],
+    members: &[usize],
+    password: Option<&str>,
+    states: &mut [State],
+) -> Result<Vec<usize>> {
+    let copies: Vec<&Pending> = members.iter().map(|&i| &pending[i]).collect();
+    for copy in &copies {
+        // A fresh temporary file is empty already.
+        if copy.touched.load(Ordering::Relaxed) {
+            copy.open()?.set_len(0)?;
+        }
+    }
+    let mut open = Vec::new();
+    match extract(source, &copies, names, password) {
+        Ok(()) => {
+            for &i in members {
+                states[i] = State::Copied;
             }
         }
-        match extract(source, &copies, password, whole) {
-            Ok(()) => {
-                for &i in members {
+        Err(err) if err.kind == "damaged" => {
+            for &i in members {
+                if pending[i].verified()? {
                     states[i] = State::Copied;
+                } else {
+                    open.push(i);
                 }
             }
-            Err(err) if err.kind == "damaged" => {
-                for &i in members {
-                    if pending[i].verified()? {
-                        states[i] = State::Copied;
-                    } else {
-                        open.push(i);
-                    }
-                }
-            }
-            Err(err) => return Err(err),
         }
+        Err(err) => return Err(err),
     }
     Ok(open)
 }
@@ -1098,7 +1051,7 @@ fn salvage(
         if open.is_empty() {
             return Ok(());
         }
-        open = pass(source, pending, &open, password, states, false)?;
+        open = pass(source, pending, &open, password, states)?;
         let Some(&first) = open.first() else {
             return Ok(());
         };
@@ -1131,28 +1084,19 @@ fn single(
     password: Option<&str>,
     states: &mut [State],
 ) -> Result<()> {
-    if !pass(source, pending, &[member], password, states, false)?.is_empty() {
+    if !pass(source, pending, &[member], password, states)?.is_empty() {
         states[member] = State::Damaged;
     }
     Ok(())
 }
 
-/// Streams `copies` out of one 7zz pass, each into its temporary file. Copies that are the
-/// `whole` archive are not named: an empty name selects every member.
+/// Streams `copies` out of the 7zz pass over `names`, each into its temporary file.
 fn extract(
     source: &Source,
     copies: &[&Pending],
+    names: &[&str],
     password: Option<&str>,
-    whole: bool,
 ) -> Result<()> {
-    let members: Vec<&str> = if whole {
-        vec![""]
-    } else {
-        copies
-            .iter()
-            .map(|copy| copy.entry.original_path.as_str())
-            .collect()
-    };
     let size: u64 = copies.iter().map(|copy| copy.entry.size).sum();
     // A member of unknown size is alone in its archive and takes all the output.
     let unknown = copies.iter().any(|copy| copy.entry.unknown_size);
@@ -1179,7 +1123,7 @@ fn extract(
     } else {
         size
     };
-    if run(source, &members, password, &mut split, limit, true)? != size && !unknown {
+    if run(source, names, password, &mut split, limit, true)? != size && !unknown {
         return Err(Error::new(
             "damaged",
             "Extracted size does not match the archive listing",
@@ -1439,42 +1383,21 @@ pub fn commands(source: &Source, operation: Operation<'_>) -> Vec<Command> {
         command.arg(&source.archive);
         return vec![command];
     }
-    if format.single_file() {
-        // The one member is the decompressed stream.
-        if let Operation::Extract(_) = operation {
-            return vec![
-                format
-                    .decompressor(&source.archive, source.multipart)
-                    .expect("compressed"),
-            ];
-        }
-        let Some(kind) = format.type_switch(source.multipart) else {
-            // Only lz4 lacks a 7zz type, and its listing comes from the frame header.
-            let mut command = Command::new("lz4");
-            command.args(["-t", "-q"]).arg(&source.archive);
-            return vec![command];
-        };
-        let mut command = Command::new("7zz");
-        command.env("TZ", "UTC");
-        match operation {
-            Operation::List => command.args(["l", "-slt", "-ba"]),
-            _ => command.args(["t", "-bso0", "-bse2"]),
-        };
-        command
-            .args(["-bd", "-bb0", "-bsp0", "-sccUTF-8"])
-            .arg(kind)
-            .arg("--")
-            .arg(&source.archive);
-        return vec![command];
-    }
-    let compressed = format.compressed_tar();
+    let extracting = matches!(operation, Operation::Extract(_));
     let mut commands = Vec::new();
-    if compressed {
-        commands.push(
-            format
-                .decompressor(&source.archive, source.multipart)
-                .expect("compressed"),
-        );
+    if format.compressed_tar() || (extracting && format.single_file()) {
+        let decompressor = format.decompressor(&source.archive, source.multipart);
+        commands.push(decompressor.expect("compressed"));
+    }
+    // The one member of a compressed file is the decompressed stream.
+    if format.single_file() && extracting {
+        return commands;
+    }
+    if format == Format::Lz4 {
+        // 7zz has no lz4 type, and the listing comes from the frame header.
+        let mut command = Command::new("lz4");
+        command.args(["-t", "-q"]).arg(&source.archive);
+        return vec![command];
     }
     let mut command = Command::new("7zz");
     command.env("TZ", "UTC");
@@ -1483,34 +1406,28 @@ pub fn commands(source: &Source, operation: Operation<'_>) -> Vec<Command> {
             command.args(["l", "-slt", "-ba"]);
         }
         Operation::Extract(members) => {
-            // A member without a name is alone in its archive and needs no filter.
+            // A member without a name is alone in its archive and needs no filter, and the
+            // whole archive takes none.
+            let named = members.iter().filter(|member| !member.is_empty());
             command
                 .args(["x", "-so", "-bso0", "-bse2", "-spd", "-y"])
-                .args(
-                    members
-                        .iter()
-                        .filter(|member| !member.is_empty())
-                        .map(|member| crate::names::argument(&format!("-i!{member}"))),
-                );
+                .args(named.map(|member| crate::names::argument(&format!("-i!{member}"))));
         }
         Operation::Test => {
             command.args(["t", "-bso0", "-bse2"]);
         }
     }
     command.args(["-bd", "-bb0", "-bsp0", "-sccUTF-8"]);
-    if compressed {
+    if format.compressed_tar() {
         command.args(["-si", "-ttar"]);
     } else {
-        match source.format {
-            Format::Tar => {
-                command.arg("-ttar");
-            }
-            // Without a type, 7zz follows a .deb into its data stream and hides the rest.
-            Format::Ar => {
-                command.arg("-tAr");
-            }
-            _ => {}
-        }
+        // Without a type, 7zz follows a .deb into its data stream and hides the rest.
+        command.args(match format {
+            Format::Tar => Some("-ttar".to_owned()),
+            Format::Ar => Some("-tAr".to_owned()),
+            _ if format.single_file() => format.type_switch(source.multipart),
+            _ => None,
+        });
         command.arg("--").arg(&source.archive);
     }
     commands.push(command);
@@ -1555,9 +1472,7 @@ pub fn run<W: Write + Send>(
 
 pub fn verify(archive: &Path, revision: &str, password: Option<&str>) -> Result<()> {
     let source = Source::open(archive)?;
-    if source.revision != revision {
-        return Err(Error::new("changed", "Archive changed; reopen it"));
-    }
+    source.expect(revision)?;
     crate::process::run(
         commands(&source, Operation::Test),
         &crate::process::password_input(password)?,
@@ -1606,7 +1521,51 @@ fn open_folder(source: &Source, destination: &Path) -> Result<fs::File> {
 
 #[cfg(test)]
 mod tests {
-    use super::{claim, crc32, release, without_password_prompt, xad_listing};
+    use super::{claim, crc32, release, selections, without_password_prompt, xad_listing};
+    use crate::listing::Entry;
+
+    #[test]
+    fn a_folder_stands_for_its_files_only_when_all_are_selected() {
+        let file = |(position, path): (usize, &str)| Entry {
+            original_path: path.into(),
+            link: path.ends_with("link").then(|| "x".into()),
+            position,
+            ..Entry::default()
+        };
+        let entries: Vec<Entry> = [
+            "a/1", "b/1", "a/in/2", "b/link", "b/in/3", "./c/4", "./c/5", "./6", "a.b/7",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(file)
+        .collect();
+        let all: Vec<&Entry> = entries.iter().collect();
+        let names = |all: &[&Entry], chosen: &[usize]| {
+            let members: Vec<&Entry> = chosen.iter().map(|&i| &entries[i]).collect();
+            let mut commands = selections(all, &members).into_iter();
+            let (names, members) = commands.next().unwrap();
+            assert!(commands.next().is_none() && members.is_sorted());
+            assert_eq!(members.len(), chosen.len());
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        };
+        // The files of `a` take turns with others, and `a.b` only starts like it.
+        assert_eq!(names(&all, &[0, 1, 2]), ["a", "b/1"]);
+        // A link in `b` keeps its name from standing for the rest, though not that of `b/in`.
+        assert_eq!(names(&all, &[1, 4]), ["b/1", "b/in"]);
+        // Names keep their stored spelling, and the bare `.` is never one.
+        assert_eq!(names(&all, &[5, 6, 7]), ["./c", "./6"]);
+        assert_eq!(names(&all, &[0, 5]), ["a/1", "./c/4"]);
+        // The whole archive needs no name; a lone member, or an unknown archive, keeps its own.
+        let every: Vec<usize> = (0..entries.len()).collect();
+        assert_eq!(names(&all, &every), [""]);
+        assert_eq!(names(&all, &[8]), ["a.b/7"]);
+        // Nor does the only file of an archive, whose name 7zz may print other than it is.
+        assert_eq!(names(&all[8..], &[8]), [""]);
+        assert_eq!(names(&[], &[0, 2]), ["a/1", "a/in/2"]);
+    }
 
     #[test]
     fn a_claim_is_released_only_while_it_is_empty() {

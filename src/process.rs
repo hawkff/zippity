@@ -103,6 +103,29 @@ pub fn start(command: &mut Command) -> Result<Process> {
     })
 }
 
+/// Starts `commands`, each reading what the one before it writes, and gives `input` to the
+/// first. The last one's output and everyone's diagnostics are left to read.
+pub fn pipeline(commands: Vec<Command>, input: &str) -> Result<Vec<Process>> {
+    let mut children: Vec<Process> = Vec::new();
+    for mut command in commands {
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        if let Some(previous) = children.last_mut() {
+            command.stdin(previous.0.stdout.take().expect("piped stdout"));
+            children.push(start(&mut command)?);
+            continue;
+        }
+        let mut child = start(command.stdin(Stdio::piped()))?;
+        let mut stdin = child.0.stdin.take().expect("piped stdin");
+        if let Err(err) = stdin.write_all(input.as_bytes())
+            && err.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return Err(err.into());
+        }
+        children.push(child);
+    }
+    Ok(children)
+}
+
 pub fn run<W: Write + Send>(
     commands: Vec<Command>,
     input: &str,
@@ -111,28 +134,7 @@ pub fn run<W: Write + Send>(
     timeout: Duration,
     progress: bool,
 ) -> Result<u64> {
-    if commands.is_empty() {
-        return Err(Error::new("request", "Archive command is missing"));
-    }
-    let mut children: Vec<Process> = Vec::new();
-    for (index, mut command) in commands.into_iter().enumerate() {
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        if let Some(previous) = children.last_mut() {
-            command.stdin(previous.0.stdout.take().expect("piped stdout"));
-        } else {
-            command.stdin(Stdio::piped());
-        }
-        let mut child = start(&mut command)?;
-        if index == 0 {
-            let mut stdin = child.0.stdin.take().expect("piped stdin");
-            if let Err(err) = stdin.write_all(input.as_bytes())
-                && err.kind() != std::io::ErrorKind::BrokenPipe
-            {
-                return Err(err.into());
-            }
-        }
-        children.push(child);
-    }
+    let mut children = pipeline(commands, input)?;
     let mut stdout = children
         .last_mut()
         .expect("command")

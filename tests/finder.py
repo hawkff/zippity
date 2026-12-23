@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """macOS Finder metadata stays out of listings and moves with its members. On macOS,
 archives keep Finder tags without other attributes, and extraction applies them."""
-import json
 from pathlib import Path
 import plistlib
 import shutil
@@ -10,20 +9,9 @@ import sys
 import tempfile
 import zipfile
 
-BINARY = Path(__file__).resolve().parents[1] / 'target/debug/zippity'
+from common import call, stored
+
 TAGS = 'com.apple.metadata:_kMDItemUserTags'
-
-
-def call(op, good=True, **values):
-    result = subprocess.run([BINARY], input=json.dumps({'op': op, **values}).encode(), capture_output=True, timeout=90)
-    assert (result.returncode == 0) == good, (op, result.stderr.decode())
-    return json.loads(result.stdout.splitlines()[-1]) if good else json.loads(result.stderr)
-
-
-def stored(archive):
-    """Member names as the archive stores them, folders included."""
-    listing = subprocess.run(['7zz', 'l', '-slt', '-ba', str(archive)], capture_output=True, text=True, check=True).stdout
-    return sorted(line[len('Path = '):] for line in listing.splitlines() if line.startswith('Path = '))
 
 
 def shown(archive):
@@ -160,4 +148,9 @@ with tempfile.TemporaryDirectory() as temporary:
         revision = call('list', archive=str(made))['source']['revision']
         call('apply', archive=str(made), revision=revision, changes=call('stage', sources=[str(extra)]))
         assert '__MACOSX/._extra.txt' in stored(made) and shown(made)['extra.txt']
+        # A save writes a new file, which keeps the tags of the archive itself.
+        tag(made, 'Purple\n3')
+        revision = call('list', archive=str(made))['source']['revision']
+        call('apply', archive=str(made), revision=revision, changes=[{'kind': 'delete', 'path': 'extra.txt'}])
+        assert tags(made) == ['Purple\n3']
     print('Finder metadata stays out of listings, moves with its members, and is kept on macOS')

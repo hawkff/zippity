@@ -595,6 +595,15 @@ local function prompt(archive, member)
 	return true
 end
 
+-- Lists an archive, asking for its password up to three times.
+local function load(archive)
+	for attempt = 0, 3 do
+		local record, err = ensure(archive)
+		if record or err.kind ~= "password" or attempt == 3 then return record, err end
+		if not prompt(archive) then return nil, failure("cancelled", "Cancelled") end
+	end
+end
+
 -- Optional, from init.lua: `preview_limit` in MiB, `listing_timeout` in seconds, and
 -- `names`, the encoding of member names that are not UTF-8. Calling it also keeps the
 -- settings chosen in the archive actions menu and the creation dialog across restarts.
@@ -694,12 +703,7 @@ function M:entry(job)
 		return notify(failure("unsupported", "Open a local archive"))
 	end
 	local archive = tostring(url.path)
-	local record, err
-	for _ = 1, 3 do
-		record, err = ensure(archive)
-		if record or err.kind ~= "password" then break end
-		if not prompt(archive) then return end
-	end
+	local record, err = load(archive)
 	-- Files open by content; an ordinary file keeps Yazi's own enter.
 	if not record and err.kind == "not_archive" and action == "enter" then
 		return ya.emit("enter", {})
@@ -953,12 +957,7 @@ function M:extract_archives(files, folder)
 			return notify(failure("unsupported", "Extract whole archives from a local directory"))
 		end
 		local archive = tostring(url.path)
-		local record, err
-		for _ = 1, 3 do
-			record, err = ensure(archive)
-			if record or err.kind ~= "password" then break end
-			if not prompt(archive) then return end
-		end
+		local record, err = load(archive)
 		if not record then return notify(err) end
 		-- Members encrypted under plain headers list without a password but cannot be copied.
 		if record.encrypted and not password(record.source.archive) and not prompt(record.source.archive) then return end
@@ -1258,7 +1257,7 @@ function M:spot(job)
 end
 
 api.context, api.selection, api.clipboard = context, selection, clipboard
-api.rpc, api.ensure, api.locate = rpc, ensure, locate
+api.rpc, api.ensure, api.load, api.locate = rpc, ensure, load, locate
 api.password, api.prompt, api.notify = password, prompt, notify
 api.address, api.is_archive, api.announce = address, is_archive, announce
 api.invalidate, api.search_entries = invalidate, search_entries

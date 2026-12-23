@@ -1,18 +1,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 
 pub const MAX_ENTRIES: usize = 200_000;
 const MAX_PATH_BYTES: usize = 16 * 1024 * 1024;
 
-#[derive(Clone, Debug, Serialize)]
+/// A member. The plugin reads some of these fields; a listing kept in a member cache needs
+/// them all, and leaves out what a member lacks.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
 pub struct Entry {
     pub path: String,
     pub original_path: String,
     pub directory: bool,
-    #[serde(skip)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub implicit_directory: bool,
     pub size: u64,
     /// The format does not store the size; only a lone member can lack one.
@@ -29,18 +32,36 @@ pub struct Entry {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub finder: bool,
     /// Order in the 7zz listing, which is also the order 7zz extracts members in.
-    #[serde(skip)]
     pub position: usize,
     /// CRC-32 of the member's data, when the format stores one.
-    #[serde(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub crc: Option<u32>,
     /// Bytes the listing counts for the member in the archive. A solid block counts all of
     /// its bytes for its first member.
-    #[serde(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub packed: Option<u64>,
     /// Members of one group decode as one solid stream: a 7z block or a RAR solid run.
-    #[serde(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<u64>,
+}
+
+impl Entry {
+    /// A folder that only the paths of members imply.
+    pub fn implied(path: &str) -> Self {
+        Self {
+            path: path.into(),
+            original_path: path.into(),
+            directory: true,
+            implicit_directory: true,
+            ..Self::default()
+        }
+    }
+}
+
+/// The entry at `path` among `entries`, which are sorted by path.
+pub fn find<'a>(entries: &'a [Entry], path: &str) -> Option<&'a Entry> {
+    let found = entries.binary_search_by(|entry| entry.path.as_str().cmp(path));
+    found.ok().map(|found| &entries[found])
 }
 
 pub fn validate_path(path: &str) -> Result<()> {
@@ -217,23 +238,7 @@ pub fn parse(text: &str, unnamed: &str) -> Result<Listing> {
         entries.remove(link);
     }
     for parent in implied {
-        let entry = Entry {
-            path: parent.clone(),
-            original_path: parent.clone(),
-            directory: true,
-            implicit_directory: true,
-            size: 0,
-            unknown_size: false,
-            encrypted: false,
-            modified: None,
-            mode: None,
-            link: None,
-            finder: false,
-            position: 0,
-            crc: None,
-            packed: None,
-            group: None,
-        };
+        let entry = Entry::implied(&parent);
         entries.insert(parent, entry);
     }
     Ok(Listing {
@@ -342,11 +347,9 @@ fn entry(fields: &Fields, unnamed: &str) -> Result<Parsed> {
         path: path.to_owned(),
         original_path: original_path.to_owned(),
         directory,
-        implicit_directory: false,
         size,
         unknown_size,
         encrypted: fields.get("Encrypted") == Some(&"+"),
-        position: 0,
         crc: fields
             .get("CRC")
             .and_then(|value| u32::from_str_radix(value, 16).ok()),
@@ -359,14 +362,8 @@ fn entry(fields: &Fields, unnamed: &str) -> Result<Parsed> {
             let target = fields.get("Symbolic Link").copied().unwrap_or_default();
             crate::names::decode(target).unwrap_or_else(|| target.to_owned())
         }),
-        finder: false,
-        modified: fields.get("Modified").and_then(|value| {
-            let date = chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.f")
-                .ok()?
-                .and_utc();
-            (date.timestamp() >= 0)
-                .then(|| date.timestamp() as f64 + f64::from(date.timestamp_subsec_nanos()) / 1e9)
-        }),
+        modified: fields.get("Modified").and_then(|value| timestamp(value)),
+        ..Entry::default()
     }))
 }
 
@@ -525,6 +522,38 @@ pub fn split_mac_metadata(entries: &mut Vec<Entry>) -> Vec<Entry> {
     metadata.into_iter().map(|(entry, _)| entry).collect()
 }
 
+/// Seconds since 1970 for a time as 7zz prints it, in UTC with an optional fraction, or as
+/// lsar does, with an offset such as +0200. Earlier times count as none.
+fn timestamp(text: &str) -> Option<f64> {
+    let mut parts = text.split(' ');
+    let mut date = parts.next()?.splitn(3, '-').map(|part| part.parse().ok());
+    let (year, month, day): (i64, i64, i64) = (date.next()??, date.next()??, date.next()??);
+    let mut time = parts.next()?.splitn(3, ':');
+    let hour: i64 = time.next()?.parse().ok()?;
+    let minute: i64 = time.next()?.parse().ok()?;
+    let second: f64 = time.next()?.parse().ok()?;
+    let offset: i64 = parts.next().map_or(Ok(0), str::parse).ok()?;
+    if !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..24).contains(&hour)
+        || !(0..60).contains(&minute)
+        || !(0.0..61.0).contains(&second)
+        || !(-2400..=2400).contains(&offset)
+    {
+        return None;
+    }
+    // Years that start in March put the leap day last, so each month starts at a fixed day.
+    let (year, month) = if month > 2 {
+        (year, month - 3)
+    } else {
+        (year - 1, month + 9)
+    };
+    let days = 365 * year + year / 4 - year / 100 + year / 400 + (153 * month + 2) / 5 + day;
+    let minutes = (days - 719_469) * 1440 + hour * 60 + minute - offset / 100 * 60 - offset % 100;
+    Some((minutes * 60) as f64 + second).filter(|seconds| *seconds >= 0.0)
+}
+
 fn parse_mode(mode: &str) -> Option<u32> {
     if mode.len() != 10 {
         return None;
@@ -676,9 +705,27 @@ mod tests {
     }
 
     #[test]
-    fn parses_fractional_utc_timestamps() {
+    fn parses_timestamps() {
         let entries = entries("Path = notes.txt\nSize = 1\nModified = 1970-01-02 00:00:01.125\n");
         assert_eq!(entries[0].modified, Some(86401.125));
+        for (text, seconds) in [
+            ("1970-01-01 00:00:00", Some(0.0)),
+            ("2000-02-29 12:00:00", Some(951_825_600.0)),
+            ("2000-03-01 00:00:00", Some(951_868_800.0)),
+            ("2100-03-01 00:00:00", Some(4_107_542_400.0)),
+            ("2026-12-31 23:59:59.5", Some(1_798_761_599.5)),
+            ("2026-10-25 01:52:19 +0000", Some(1_792_893_139.0)),
+            ("2026-10-25 07:22:19 +0530", Some(1_792_893_139.0)),
+            ("2026-10-24 22:22:19 -0330", Some(1_792_893_139.0)),
+            ("1970-01-01 00:00:00 +0100", None),
+            ("1601-01-01 00:00:00", None),
+            ("2026-13-01 00:00:00", None),
+            ("2026-01-01 00:00:inf", None),
+            ("2026-01-01", None),
+            ("", None),
+        ] {
+            assert_eq!(timestamp(text), seconds, "{text:?}");
+        }
     }
 
     #[test]

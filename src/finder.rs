@@ -3,7 +3,7 @@
 //! AppleDouble `._name` files under a top-level `__MACOSX` folder.
 
 #[cfg(target_os = "macos")]
-pub use mac::{apply, attributes, pack};
+pub use mac::{apply, attributes, keep, pack};
 
 #[cfg(target_os = "macos")]
 mod mac {
@@ -100,12 +100,16 @@ mod mac {
         packed.flush()?;
         let unpacked = tempfile::NamedTempFile::new()?;
         convert(packed.path(), unpacked.path(), COPYFILE_UNPACK)?;
-        for (name, value) in attributes(unpacked.path()) {
-            // A file system that refuses one attribute, as a folder refuses a resource
-            // fork, still takes the others.
+        keep(unpacked.path(), target);
+        Ok(())
+    }
+
+    /// Gives `target` the kept attributes of `from`. A file system that refuses one, as a
+    /// folder refuses a resource fork, still takes the others.
+    pub fn keep(from: &Path, target: &fs::File) {
+        for (name, value) in attributes(from) {
             let _ = rustix::fs::fsetxattr(target, name, &value, XattrFlags::empty());
         }
-        Ok(())
     }
 }
 
@@ -125,3 +129,6 @@ pub fn pack(
 
 #[cfg(not(target_os = "macos"))]
 pub fn apply(_data: &[u8], _target: &std::fs::File) {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn keep(_from: &std::path::Path, _target: &std::fs::File) {}

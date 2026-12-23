@@ -2,21 +2,13 @@
 """Member names in encodings older than UTF-8 are shown as the chosen encoding reads them,
 and 7zz still finds the members under the names it printed."""
 import io
-import json
 import os
 from pathlib import Path
-import subprocess
 import tarfile
 import tempfile
 import zipfile
 
-BINARY = Path(__file__).resolve().parents[1] / 'target/debug/zippity'
-
-
-def call(op, good=True, **values):
-    result = subprocess.run([BINARY], input=json.dumps({'op': op, **values}).encode(), capture_output=True, timeout=90)
-    assert (result.returncode == 0) == good, (op, result.stderr.decode())
-    return json.loads(result.stdout.splitlines()[-1]) if good else json.loads(result.stderr)
+from common import call
 
 
 def legacy(path, members, encoding):

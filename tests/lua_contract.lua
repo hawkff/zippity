@@ -196,7 +196,7 @@ actions:entry({
 	is_archive = function(url) return url.spec.scheme == "zippity" end,
 	-- Yazi addresses a local folder by its parent and name.
 	address = function(url) return "/", url.path:match("[^/]+$") end,
-	ensure = function() return { source = { archive = archive } } end,
+	load = function() return { source = { archive = archive } } end,
 	clipboard = function() return { Url("/files/notes.txt") }, false end,
 	rpc = function(request) staged = request; return nil, { kind = "stop", message = "Stop after staging" } end,
 	notify = function() end,
@@ -394,4 +394,29 @@ local opened = "/files/link-to-lapsed.zip"
 state, now = { loading = {}, names = { [opened] = "gbk" } }, 100
 assert(leased:File { url = { path = opened .. "/notes.txt", base = { path = opened }, spec = lapsed_url.spec } })
 assert(state.names[lapsed] == "gbk", "The choice follows the archive to its own path")
+-- Each of the three passwords a user may type is tried, and then the archive stays locked.
+local typed, tried = 0, {}
+ya.input = function() typed = typed + 1; return "password-" .. typed, 1 end
+local guarded = dofile("zippity.yazi/main.lua")
+state, now, notifications = { loading = {} }, 100, {}
+local spawn = getmetatable(Command).__call
+getmetatable(Command).__call = function(...)
+	local command = spawn(...)
+	local start = command.spawn
+	function command:spawn()
+		local child = start(self)
+		function child:wait_with_output()
+			tried[#tried + 1] = self.request.password or "none"
+			return { status = { success = false }, stdout = "", stderr = "locked" }
+		end
+		function child:read_line_with() return nil, 2 end
+		return child
+	end
+	return command
+end
+ya.json_decode = function(value) return value == "locked" and { kind = "password", message = "Locked" } or nil end
+cx.active.current.cwd, cx.active.current.hovered = Url("/files"), { url = Url(lapsed), stat = {}, cha = {} }
+guarded:entry { args = { "enter" } }
+assert(table.concat(tried, " ") == "none password-1 password-2 password-3", table.concat(tried, " "))
+assert(typed == 3 and #notifications == 1, "A fourth prompt is never shown")
 print("Lua preview toggling, safety guards, read-only, cleanup, and provider contracts passed")

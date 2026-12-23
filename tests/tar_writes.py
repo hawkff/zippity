@@ -2,27 +2,12 @@
 """tar archives, plain or compressed, and single compressed files are created, edited, and
 saved like ZIP archives, without passwords or volumes."""
 import io
-import json
 from pathlib import Path
 import shutil
-import subprocess
 import tarfile
 import tempfile
 
-BINARY = Path(__file__).resolve().parents[1] / 'target/debug/zippity'
-
-
-def call(op, good=True, **values):
-    result = subprocess.run([BINARY], input=json.dumps({'op': op, **values}).encode(), capture_output=True, timeout=90)
-    assert (result.returncode == 0) == good, (op, result.stderr.decode())
-    return json.loads(result.stdout.splitlines()[-1]) if good else json.loads(result.stderr)
-
-
-def content(archive, revision, member):
-    """What a member holds, copied out."""
-    with tempfile.TemporaryDirectory() as out:
-        call('copy', archive=str(archive), revision=revision, member=member, destination=str(Path(out) / 'member'))
-        return (Path(out) / 'member').read_bytes()
+from common import call, content
 
 
 def plain(index):
