@@ -30,6 +30,7 @@ archives through [RARLAB `rar`](https://www.rarlab.com/download.htm) if you inst
   - [Multipart archives](#multipart-archives)
   - [Permissions and times](#permissions-and-times)
   - [Symbolic links](#symbolic-links)
+- [Searching](#searching)
 - [Previews and large files](#previews-and-large-files)
 - [Editing archives](#editing-archives)
 - [Creating archives](#creating-archives)
@@ -105,9 +106,9 @@ Install Yazi and 7-Zip with [Homebrew](https://brew.sh/):
 brew install yazi sevenzip
 ```
 
-Homebrew builds `7zz` without the RAR decoder. It lists RAR archives, but compressed
-members fail as damaged. To preview and extract them, install the official build and keep
-`$HOME/.local/bin` ahead of Homebrew on PATH:
+Homebrew builds `7zz` without the RAR decoder, and so its older `p7zip`. Zippity then lists
+RAR archives but can't preview or extract compressed members, and says why. For RAR, install
+the official build and put `$HOME/.local/bin` before Homebrew's folder on PATH:
 
 ```sh
 mkdir -p "$HOME/.local/bin"
@@ -304,7 +305,9 @@ damaged-copy options, the last format, and each format's compression settings.
 | Alt-p | Preview the hovered member. A nested archive previews as its listing. |
 | Tab | Show what the archive holds for the hovered member: sizes, checksum, and metadata. Tab is Yazi's own key for file properties. |
 | Alt-f | Search member paths across the whole archive. |
+| Alt-g | Search for text inside the archive's files. |
 | Alt-t | Verify the archive's integrity. |
+| Alt-c | Cancel a running extraction, save, creation, search, or integrity check. |
 | Alt-a | Open the archive actions menu. |
 | `y`, then `p` | Extract the copied members into the current local folder without overwriting anything. |
 | `P` | Extract and overwrite, replacing each destination only after its member decodes. |
@@ -343,6 +346,16 @@ the folder if it is missing.
 While members are copied, the header shows the share of bytes written, such as
 `[EXTRACT 45%]`. Creating, saving, and verifying show `[CREATE]`, `[SAVE]`, or
 `[VERIFY]` for as long as they run.
+
+Alt-c cancels a running operation and removes its partial files. If several run, it asks
+which one. Members extracted by an earlier step stay, and a cancelled save leaves the archive
+as it was.
+
+"Extract members by pattern" in the archive actions menu (Alt-a, then `o`) asks for patterns
+such as `*.jpg *.png` and a folder. It extracts the matching files with their folders, from
+the archive you are in or from the selected ones. A pattern without a slash matches file
+names. One with a slash matches whole paths, as in `docs/*`, where `**` also crosses folders.
+`?` stands for one character, and case doesn't matter.
 
 Outside archives, `p`, `P`, and `x` act on ordinary files as they do in Yazi. Copy
 archive members and ordinary files separately. Zippity extracts only into local folders,
@@ -388,6 +401,17 @@ Preview caches stay private either way.
 Zippity lists a symbolic link when its target stays inside the archive, and extracts it
 as a link when the target also stays inside the destination folder. It leaves out any
 other link and reports it. [Limits](#limits) lists what else stays hidden.
+
+## Searching
+
+Alt-f searches member paths. Alt-g searches the data of every member for text and lists each
+match as `path:line`, with the line of its first match. Choose one to go to that member.
+
+Lowercase text matches either case of the letters A to Z. Text with an uppercase letter
+matches exactly. Zippity compares UTF-8 text as it is stored, so it doesn't look inside
+documents that are compressed themselves, such as docx or PDF. A search decodes the whole
+archive once and writes nothing to disk. It needs an archive without pending changes, and
+doesn't read the formats that go through `unar`.
 
 ## Previews and large files
 
@@ -439,7 +463,7 @@ archive actions menu (Alt-a):
 | --- | --- |
 | Add | Yank local files or folders, return to the archive, and choose Add. Pasting into the archive during an edit session also stages them in the current folder. |
 | Delete | Select members and choose Delete. |
-| Rename | Hover a member, choose Rename, and enter its new path in the archive. |
+| Rename | Hover a member, choose Rename, and enter its new path in the archive. With several members selected, their paths open in your editor, one on each line. Change the lines you want and keep their number and order. Members can trade names. |
 | Replace | Yank one local file, hover a member, and choose Replace. |
 
 ![An edit session in website-backup.zip after renaming index.html to home.html, with the header counting one unsaved change](screenshots/edit-session.png)
@@ -600,8 +624,8 @@ Removing files doesn't securely erase them from disk.
   program that writes the same name between those two steps loses its file.
 - You can't edit existing split sets or nested archives in place. Extract them to a
   standalone archive first.
-- Some actions take several passes over the archive, so large edit batches and random
-  seeks in solid archives can be slow.
+- Some actions take several passes over the archive, so edits that mix renames, additions, and
+  deletions, and random seeks in solid archives, can be slow.
 
 ## Development
 
