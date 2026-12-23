@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, undecodable};
 
 pub struct Process(pub Child);
 
@@ -259,7 +259,7 @@ pub fn run<W: Write + Send>(
                 let whole = bytes[..65_536].iter().rposition(|&byte| byte == b'\n');
                 bytes.truncate(whole.map_or(0, |end| end + 1));
             }
-            diagnostic.push_str(&String::from_utf8_lossy(&bytes));
+            diagnostic.push_str(&crate::names::printed(&bytes));
         }
         if !status? {
             if wrong_password(&diagnostic) {
@@ -267,6 +267,14 @@ pub fn run<W: Write + Send>(
                     "password",
                     "Archive needs a password, or the password is incorrect",
                 ));
+            }
+            let unsupported: Vec<String> = diagnostic
+                .lines()
+                .filter_map(|line| line.strip_prefix("ERROR: Unsupported Method : "))
+                .map(str::to_owned)
+                .collect();
+            if !unsupported.is_empty() {
+                return Err(undecodable(unsupported));
             }
             if member_failure(&diagnostic) {
                 return Err(Error::new(

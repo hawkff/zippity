@@ -705,6 +705,9 @@ fn prepare_inputs<'a>(
     let mut directories = StagedDirectories(Vec::new());
     let mut names = Vec::new();
     for change in &changes {
+        if crate::cancelled() {
+            return Err(Error::new("cancelled", "Archive operation cancelled"));
+        }
         let entry = change.entry()?;
         let target = inputs.join(&change.path);
         if fs::symlink_metadata(&target).is_ok() {
@@ -1161,6 +1164,9 @@ pub fn convert(
             "Cannot save a copy that would omit symbolic links",
         ));
     }
+    if !report.undecodable.is_empty() {
+        return Err(crate::error::undecodable(report.undecodable));
+    }
     if !report.damaged.is_empty() || !report.lost.is_empty() {
         return Err(Error::new(
             "damaged",
@@ -1194,17 +1200,53 @@ pub fn convert(
     )
 }
 
-/// The stored Finder metadata entries in `index` that describe `path` or a member inside it.
-/// Folders that only paths imply are left out, since a backend can neither rename nor delete
-/// them by name.
-fn companions<'a>(index: &'a engine::Index, path: &str) -> Vec<&'a Entry> {
+/// Splits consecutive renames into passes. The backends apply all the renames of one command
+/// at once, each to the names from before it, so a chain such as `b` to `c` then `a` to `b`
+/// takes one pass. A rename of something that an earlier one moved starts another.
+fn rename_passes<'a>(
+    renames: impl Iterator<Item = (&'a str, &'a str)>,
+) -> Vec<Vec<(&'a str, &'a str)>> {
+    /// Whether `paths` holds `path`, a folder above it, or a member below it.
+    fn overlaps(paths: &BTreeSet<&str>, path: &str) -> bool {
+        let below = format!("{path}/");
+        let mut above = std::iter::successors(Some(path), |path| {
+            path.rsplit_once('/').map(|(folder, _)| folder)
+        });
+        above.any(|path| paths.contains(path))
+            || paths
+                .range(below.as_str()..)
+                .next()
+                .is_some_and(|next| next.starts_with(&below))
+    }
+    let mut passes: Vec<Vec<(&str, &str)>> = Vec::new();
+    let (mut from_all, mut to_all) = (BTreeSet::new(), BTreeSet::new());
+    for (from, to) in renames.filter(|(from, to)| from != to) {
+        let new = passes.is_empty()
+            || overlaps(&from_all, from)
+            || overlaps(&to_all, from)
+            || overlaps(&to_all, to);
+        if new {
+            passes.push(Vec::new());
+            (from_all, to_all) = Default::default();
+        }
+        passes.last_mut().expect("a pass").push((from, to));
+        from_all.insert(from);
+        to_all.insert(to);
+    }
+    passes
+}
+
+/// The stored Finder metadata entries in `index`, each with the member it describes. Folders
+/// that only paths imply are left out, since a backend can neither rename nor delete them by
+/// name.
+fn descriptions(index: &engine::Index) -> Vec<(String, listing::Style, &Entry)> {
     index
         .metadata
         .iter()
         .filter(|entry| !entry.implicit_directory)
-        .filter(|entry| {
-            listing::described(&entry.path, entry.directory)
-                .is_some_and(|(member, _)| under(&member, path))
+        .filter_map(|entry| {
+            let (member, style) = listing::described(&entry.path, entry.directory)?;
+            Some((member, style, entry))
         })
         .collect()
 }
@@ -1381,11 +1423,24 @@ pub fn apply(
         .entries
         .iter()
         .any(|entry| entry.original_path != entry.path);
-    // Consecutive additions share one backend pass, and so do consecutive deletions.
-    for batch in changes.chunk_by(|a, b| {
-        std::mem::discriminant(a) == std::mem::discriminant(b)
-            && !matches!(a, Change::Rename { .. })
-    }) {
+    let settle = || -> Result<engine::Index> {
+        let current = engine::list(&working, password)?;
+        store_implicit_directories(
+            &current,
+            &working,
+            temporary.path(),
+            &settings,
+            write_password,
+        )?;
+        Ok(current)
+    };
+    fn original<'a>(current: &'a engine::Index, path: &str) -> Result<&'a str> {
+        listing::find(&current.entries, path)
+            .map(|entry| entry.original_path.as_str())
+            .ok_or_else(|| Error::new("missing", "Edited archive member is missing"))
+    }
+    // Consecutive changes of one kind share a backend pass.
+    for batch in changes.chunk_by(|a, b| std::mem::discriminant(a) == std::mem::discriminant(b)) {
         if let Change::Put(_) = batch[0] {
             let inputs: BTreeMap<_, _> = batch
                 .iter()
@@ -1438,64 +1493,62 @@ pub fn apply(
             }
             continue;
         }
-        let current = engine::list(&working, password)?;
-        store_implicit_directories(
-            &current,
-            &working,
-            temporary.path(),
-            &settings,
-            write_password,
-        )?;
-        let original = |path: &String| {
-            listing::find(&current.entries, path)
-                .map(|entry| entry.original_path.as_str())
-                .ok_or_else(|| Error::new("missing", "Edited archive member is missing"))
-        };
-        if let Change::Rename { from, to } = &batch[0] {
-            let mut pairs = vec![(original(from)?.to_owned(), to.clone())];
-            // Finder metadata moves with its member. Entries inside a folder that moves,
-            // such as `._name` files beside the members of a renamed folder, move with it.
-            let moving: Vec<&Entry> = companions(&current, from)
-                .into_iter()
-                .filter(|entry| !under(&entry.path, from))
-                .collect();
-            let folders: BTreeSet<&str> = moving
-                .iter()
-                .filter(|entry| entry.directory)
-                .map(|entry| entry.path.as_str())
-                .collect();
-            for entry in &moving {
-                let mut at = entry.path.as_str();
-                let mut carried = false;
-                while let Some((parent, _)) = at.rsplit_once('/') {
-                    carried |= folders.contains(parent);
-                    at = parent;
+        if let Change::Rename { .. } = batch[0] {
+            let renames = batch.iter().map(|change| match change {
+                Change::Rename { from, to } => (from.as_str(), to.as_str()),
+                _ => unreachable!(),
+            });
+            for moves in rename_passes(renames) {
+                let current = settle()?;
+                let described = descriptions(&current);
+                let mut pairs = Vec::new();
+                for (from, to) in moves {
+                    pairs.push((original(&current, from)?.to_owned(), to.to_owned()));
+                    // Finder metadata moves with its member. Entries inside a folder that
+                    // moves, such as `._name` files beside the members of a renamed folder,
+                    // move with it.
+                    let moving: Vec<_> = described
+                        .iter()
+                        .filter(|(member, _, entry)| {
+                            under(member, from) && !under(&entry.path, from)
+                        })
+                        .collect();
+                    let folders: BTreeSet<&str> = moving
+                        .iter()
+                        .filter(|(_, _, entry)| entry.directory)
+                        .map(|(_, _, entry)| entry.path.as_str())
+                        .collect();
+                    for (member, style, entry) in moving {
+                        let mut above = std::iter::successors(
+                            entry.path.rsplit_once('/').map(|(folder, _)| folder),
+                            |path| path.rsplit_once('/').map(|(folder, _)| folder),
+                        );
+                        if above.any(|folder| folders.contains(folder)) {
+                            continue;
+                        }
+                        let moved = format!("{to}{}", &member[from.len()..]);
+                        let companion = listing::companion(&moved, *style);
+                        pairs.push((entry.original_path.clone(), companion));
+                    }
                 }
-                if carried {
-                    continue;
-                }
-                let (member, style) =
-                    listing::described(&entry.path, entry.directory).expect("described entry");
-                let moved = format!("{to}{}", &member[from.len()..]);
-                pairs.push((
-                    entry.original_path.clone(),
-                    listing::companion(&moved, style),
-                ));
+                rename(&working, format, &pairs, password)?;
             }
-            rename(&working, format, &pairs, password)?;
             continue;
         }
+        let current = settle()?;
+        let described = descriptions(&current);
         let mut names = Vec::new();
         for change in batch {
             let Change::Delete { path } = change else {
                 unreachable!()
             };
-            names.push(original(path)?);
+            names.push(original(&current, path)?);
             // A member's Finder metadata, and that of the members inside it, goes with it.
             names.extend(
-                companions(&current, path)
-                    .into_iter()
-                    .map(|entry| entry.original_path.as_str()),
+                described
+                    .iter()
+                    .filter(|(member, _, _)| under(member, path))
+                    .map(|(_, _, entry)| entry.original_path.as_str()),
             );
         }
         delete(&working, format, &names, password)?;
@@ -1540,15 +1593,13 @@ pub fn apply(
             "Refusing to remove archive header encryption",
         ));
     }
-    index.source.unchanged()?;
-    if crate::cancelled() {
-        return Err(Error::new("cancelled", "Archive save cancelled"));
-    }
     let mode = fs::metadata(&index.source.archive)?.mode() & 0o777;
     fs::set_permissions(&working, fs::Permissions::from_mode(mode))?;
     let saved = fs::File::open(&working)?;
     finder::keep(&index.source.archive, &saved);
     saved.sync_all()?;
+    index.source.unchanged()?;
+    crate::commit()?;
     fs::rename(&working, &index.source.archive)?;
     engine::list(&index.source.archive, password)
 }
@@ -1592,6 +1643,34 @@ mod tests {
             to: "c".into(),
         };
         assert_eq!(paths(rename), ["a-b", "a.b", "a0", "c", "c/b"]);
+    }
+
+    #[test]
+    fn renames_share_a_pass_unless_one_builds_on_another() {
+        let passes = |renames: &[(&'static str, &'static str)]| -> Vec<Vec<_>> {
+            rename_passes(renames.iter().copied())
+        };
+        // A chain and unrelated names take one pass.
+        let chain = [
+            ("3", "4"),
+            ("2", "3"),
+            ("1", "2"),
+            ("d/x", "e/x"),
+            ("5", "5"),
+        ];
+        assert_eq!(passes(&chain), [chain[..4].to_vec()]);
+        // Any number of members that trade names through names of their own take two.
+        let trade = [("a", "t"), ("b", "u"), ("t", "b"), ("u", "a")];
+        assert_eq!(passes(&trade), [trade[..2].to_vec(), trade[2..].to_vec()]);
+        // So does a rename inside or above something already moved.
+        for (first, second) in [
+            (("a", "b"), ("b/x", "c")),
+            (("x", "a/x"), ("a", "b")),
+            (("a/x", "b"), ("a", "c")),
+            (("a", "b"), ("c", "b/c")),
+        ] {
+            assert_eq!(passes(&[first, second]), [[first], [second]]);
+        }
     }
 
     #[test]

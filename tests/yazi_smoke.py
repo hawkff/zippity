@@ -79,8 +79,14 @@ def run():
         subprocess.run([REPO / "target/debug/zippity"], input=json.dumps(request).encode(), capture_output=True, check=True)
         # A same-length edit that preserves the modification time.
         editor = root / "line editor.sh"
-        editor.write_text('#!/bin/sh\nset -e\ntouch -r "$1" "$1.time"\nprintf "Edit this member.\\n" > "$1"\ntouch -r "$1.time" "$1"\n')
+        editor.write_text('#!/bin/sh\nset -e\n# The names of several members trade places.\n'
+            'case "$1" in */names.txt) sed -e s/two/2/ -e s/additional/two/ -e s/2/additional/ "$1" > "$1.new"; mv "$1.new" "$1"; exit;; esac\ntouch -r "$1" "$1.time"\nprintf "Edit this member.\\n" > "$1"\ntouch -r "$1.time" "$1"\n')
         editor.chmod(0o755)
+        # While the file `slow` exists, extraction hangs, for something to cancel.
+        slow, real = root / "slow", shutil.which("7zz")
+        (root / "bin").mkdir()
+        (root / "bin/7zz").write_text(f'#!/bin/sh\n[ -e {shlex.quote(str(slow))} ] && [ "$1" = x ] && exec sleep 60\nexec {shlex.quote(real)} "$@"\n')
+        (root / "bin/7zz").chmod(0o755)
         originals = {path: path.read_bytes() for path in (archive, encrypted)}
         keymap = (config / "keymap.toml").read_text()
         shortcuts = "\n".join(
@@ -112,7 +118,7 @@ def run():
             XDG_STATE_HOME=str(root / "state"),
             TMPDIR=str(root / "tmp"),
             HOME=str(root / "home"),
-            PATH=str(REPO / "target/debug") + os.pathsep + env["PATH"],
+            PATH=os.pathsep.join((str(REPO / "target/debug"), str(root / "bin"), env["PATH"])),
         )
         env.pop("VISUAL", None)
         for tool in ("yazi", "zippity", "7zz", "file", "tmux"):
@@ -338,6 +344,49 @@ def run():
             keys("M-t")
             wait(lambda: "Archive integrity verified" in screen(), "Integrity action failed")
 
+            # Alt-g searches the data of the members and names the line of the first match.
+            keys("M-g")
+            wait(lambda: "Search inside files" in screen(), "Text search prompt is missing")
+            tmux("send-keys", "-t", "smoke", "-l", "nested directory")
+            keys("Enter")
+            wait(lambda: "folder/nested.txt:1" in screen(), "Text inside a member was not found")
+            keys("1")
+            wait(lambda: "nested.txt" in screen().splitlines()[-1], "Text search did not reveal its result")
+            keys("h")
+
+            # A pattern extracts what matches, with its folders. Inside an archive, a relative
+            # path starts beside that archive.
+            keys("M-a")
+            wait(lambda: "members by pattern" in screen(), "Archive actions menu is missing")
+            keys("o")
+            wait(lambda: "Extract members matching" in screen(), "Pattern prompt is missing")
+            tmux("send-keys", "-t", "smoke", "-l", "*.TXT")
+            keys("Enter")
+            wait(lambda: "Extract into folder" in screen(), "The destination prompt is missing")
+            keys("C-u")
+            tmux("send-keys", "-t", "smoke", "-l", str(root / "matching"))
+            keys("Enter")
+            wait(lambda: (root / "matching/example/notes.txt").exists(), "Matching members were not extracted", timeout=60)
+            idle("Extracting matching members did not finish")
+            found = sorted(str(path.relative_to(root / "matching")) for path in (root / "matching").rglob("*") if path.is_file())
+            assert found == ["example/folder/nested.txt", "example/notes.txt"], found
+
+            # Alt-c stops a running extraction and leaves no partial file.
+            keys("F8")
+            wait(lambda: "example.zip" in screen().splitlines()[-1], "Archive was not selected")
+            slow.touch()
+            before = {path.name for path in data.iterdir()}
+            keys("M-x")
+            wait(lambda: "[EXTRACT" in screen(), "The extraction to cancel did not start")
+            wait(lambda: list(data.glob("*/.zippity-*")), "The extraction to cancel wrote no temporary file")
+            keys("M-c")
+            wait(lambda: "Extraction cancelled" in screen(), "The extraction was not cancelled")
+            wait(lambda: "[EXTRACT" not in screen(), "The cancelled extraction still shows as running")
+            slow.unlink()
+            assert not list(data.rglob(".zippity-*")), "A cancelled extraction left partial files"
+            for name in {path.name for path in data.iterdir()} - before:
+                shutil.rmtree(data / name)
+
             keys("F10")
             wait(lambda: "editable.zip" in screen(), "Editable archive was not selected")
             keys("l")
@@ -364,7 +413,8 @@ def run():
             keys("y", "F6")
             wait(lambda: screen().splitlines()[0].split()[0].endswith("/out"), "Draft extraction destination was not selected")
             keys("p")
-            wait(lambda: "Selected members extracted." in screen(), "Draft-only directory metadata failed")
+            wait(lambda: (out / "newdir/renamed.txt").exists(), "Draft-only directory metadata failed")
+            idle("Extracting from the edit session did not finish")
             assert (out / "newdir/renamed.txt").read_text() == "Editable archive member.\n"
             keys("F10")
             wait(lambda: "editable.zip" in screen().splitlines()[-1], "Editable archive was not selected")
@@ -412,6 +462,26 @@ def run():
             wait(lambda: "[UNSAVED" not in screen(), "The edited member was not saved")
             with ZipFile(editable) as saved:
                 assert saved.read("two.txt") == b"Edit this member.\n"
+            # Rename opens the names of several selected members in the editor, and one save
+            # lets two of them trade names.
+            keys("g", "g")
+            wait(lambda: "newdir" in screen().splitlines()[-1], "The first member was not hovered")
+            keys("C-a")
+            time.sleep(0.5)
+            keys("F11")
+            wait(lambda: "[UNSAVED 4]" in screen(), "Two renames through the editor were not staged")
+            keys("M-s")
+            wait(lambda: "[UNSAVED" not in screen(), "The renames were not saved")
+            with ZipFile(editable) as saved:
+                assert saved.read("additional.txt") == b"Edit this member.\n"
+                assert saved.read("two.txt") == b"Added through Yazi.\n"
+            # Restore the names, which later steps use.
+            keys("C-a")
+            time.sleep(0.5)
+            keys("F11")
+            wait(lambda: "[UNSAVED 4]" in screen(), "The names were not staged back")
+            keys("M-s")
+            wait(lambda: "[UNSAVED" not in screen(), "The names were not saved back")
 
             keys("F5")
             wait(lambda: "additional.txt" in screen().splitlines()[-1], "Creation input was not selected")

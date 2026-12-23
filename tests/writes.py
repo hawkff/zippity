@@ -310,6 +310,28 @@ with tempfile.TemporaryDirectory() as temporary:
         saved = call('apply', archive=str(archive), revision=index['source']['revision'], changes=[{'kind':'delete','path':'-idq'}])
         assert {e['path'] for e in saved['entries']} == {'keep.txt'}
 
+    # Consecutive renames take one pass, and one more when some build on others. A rename through a folder that nothing else holds leaves that folder.
+    many = root / 'many-names'
+    (many / 'inner').mkdir(parents=True)
+    for name in ('1', '2', '3', 'inner/x', 'inner/y'):
+        (many / name).write_text(name)
+    for format in formats + ['tar', 'tar.gz']:
+        archive = root / ('renamed.' + format)
+        call('create', sources=[str(many / name) for name in ('1', '2', '3', 'inner')], destination=str(archive), format=format, options={'level':1})
+        index = call('list', archive=str(archive))
+        moves = [('3', '4'), ('2', '3'), ('1', '2'), ('inner/x', 'inner/t'), ('inner/y', 'inner/x'), ('inner/t', 'inner/y')]
+        changes = [{'kind':'rename','from':old,'to':new} for old, new in moves]
+        planned = call('plan', archive=str(archive), revision=index['source']['revision'], changes=changes)
+        log.write_text('')
+        saved = call('apply', archive=str(archive), revision=index['source']['revision'], changes=changes, env=env)
+        assert [json.loads(line)[1] for line in log.read_text().splitlines()].count('rn') == 2, (format, log.read_text())
+        assert {e['path'] for e in saved['entries']} == {e['path'] for e in planned} == {'2', '3', '4', 'inner', 'inner/x', 'inner/y'}
+        for member, text in {'2': '1', '3': '2', '4': '3', 'inner/x': 'inner/y', 'inner/y': 'inner/x'}.items():
+            assert content(str(archive), saved['source']['revision'], member) == text.encode(), (format, member)
+        changes = [{'kind':'rename','from':'2','to':'new/2'}, {'kind':'rename','from':'new/2','to':'1'}]
+        saved = call('apply', archive=str(archive), revision=saved['source']['revision'], changes=changes)
+        assert {e['path'] for e in saved['entries']} == {'1', '3', '4', 'inner', 'inner/x', 'inner/y', 'new'}, (format, saved['entries'])
+
     failure = root / 'failing-backend'
     failure.mkdir()
     executable = shutil.which('7zz')

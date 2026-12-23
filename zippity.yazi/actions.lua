@@ -51,8 +51,7 @@ end
 -- Runs a helper request that can take a while under a label in the header.
 local function working(api, label, request)
 	local shown = api.progress(nil, label)
-	local run = request.op == "convert" and api.copied or api.rpc
-	local result, err = run(request)
+	local result, err = api.copied(request, nil, shown)
 	api.progress(shown)
 	return result, err
 end
@@ -260,6 +259,85 @@ function A:edit(api, archive)
 	ya.emit("refresh", {})
 end
 
+-- Opens the local file `target` in $VISUAL or $EDITOR, and tells whether the editor succeeded.
+local function edited(api, target)
+	-- The shell reads the editor's command with its own quoting, as Git does.
+	local permit = ui.hide()
+	local child, spawn_err = Command("sh"):arg("-c"):arg('eval "${VISUAL:-${EDITOR:-vi}} \\"\\$1\\""'):arg("sh"):arg(target)
+		:stdin(Command.INHERIT):stdout(Command.INHERIT):stderr(Command.INHERIT):spawn()
+	local status = child and child:wait()
+	permit:drop()
+	if not child then return api.notify(fail("Cannot start the editor: " .. tostring(spawn_err))) end
+	if not status or not status.success then return api.notify(fail("The editor failed, so nothing was staged")) end
+	return true
+end
+
+-- Puts renames in an order that gives each member the name typed for it. `moves` come sorted.
+-- If one name is, holds, or lies in another, as when two members trade names, every member
+-- first takes a name of its own, those inside a folder before the folder. Then each takes its
+-- new name, folders first. `taken` holds the names in use.
+function A:rename_order(moves, taken)
+	local names, direct, changes = {}, true, {}
+	for _, move in ipairs(moves) do
+		-- Two members with one new name are left for the helper to refuse.
+		direct = direct and not names[move.from] and not names[move.to]
+		names[move.from], names[move.to], taken[move.to] = true, true, true
+	end
+	for path in pairs(names) do
+		local folder = path:match("^(.*)/[^/]*$")
+		while folder and direct do
+			direct = not names[folder]
+			folder = folder:match("^(.*)/[^/]*$")
+		end
+	end
+	if direct then
+		for i, move in ipairs(moves) do changes[i] = { kind = "rename", from = move.from, to = move.to } end
+		return changes
+	end
+	local number, arrivals = 0, {}
+	for i = #moves, 1, -1 do
+		local free
+		repeat
+			number = number + 1
+			free = ".zippity-rename-" .. number
+		until not taken[free]
+		changes[#changes + 1] = { kind = "rename", from = moves[i].from, to = free }
+		arrivals[#arrivals + 1] = { kind = "rename", from = free, to = moves[i].to }
+	end
+	table.sort(arrivals, function(a, b) return a.to < b.to end)
+	for _, change in ipairs(arrivals) do changes[#changes + 1] = change end
+	return changes
+end
+
+-- Opens the paths of several members in the editor, one on a line, and stages a rename for
+-- each line that changed. An edit session starts if none is open.
+function A:rename_many(api, archive, paths)
+	if not state_get("drafts", archive) then self:edit(api, archive) end
+	if not state_get("drafts", archive) then return end
+	local folder, cache_err = api.rpc { op = "cache" }
+	if not folder then return api.notify(cache_err) end
+	api.track_cache(folder.path, archive)
+	local target = folder.path .. "/names.txt"
+	local file, open_err = io.open(target, "w")
+	if not file then return api.notify(fail(tostring(open_err))) end
+	file:write(table.concat(paths, "\n"), "\n")
+	file:close()
+	local lines = {}
+	if edited(api, target) then for line in io.lines(target) do lines[#lines + 1] = line end end
+	api.rpc { op = "clean_cache", directory = folder.path }
+	api.cache_dirs(folder.path)
+	if #lines == 0 then return end
+	if #lines ~= #paths then return api.notify(fail("Keep one line for each member; nothing was staged")) end
+	local moves = {}
+	for i, path in ipairs(paths) do
+		if lines[i] ~= path then moves[#moves + 1] = { from = path, to = lines[i] } end
+	end
+	if #moves == 0 then return end
+	local taken = {}
+	for _, entry in ipairs(state_get("drafts", archive).entries) do taken[entry.path] = true end
+	return self:stage_selected(api, archive, self:rename_order(moves, taken))
+end
+
 -- Opens the hovered member in $VISUAL or $EDITOR and stages what the editor saved as the
 -- member's replacement. An edit session starts if none is open.
 function A:edit_member(api, archive, hovered)
@@ -277,14 +355,7 @@ function A:edit_member(api, archive, hovered)
 	local size, copy_err = api.extract { from = hovered, to = Path.os(target), overwrite = false, preserve_metadata = true }
 	if size == nil then return api.notify(fail(tostring(copy_err))) end
 	local before = api.stat_at(Url(target))
-	-- The shell reads the editor's command with its own quoting, as Git does.
-	local permit = ui.hide()
-	local child, spawn_err = Command("sh"):arg("-c"):arg('eval "${VISUAL:-${EDITOR:-vi}} \\"\\$1\\""'):arg("sh"):arg(target)
-		:stdin(Command.INHERIT):stdout(Command.INHERIT):stderr(Command.INHERIT):spawn()
-	local status = child and child:wait()
-	permit:drop()
-	if not child then return api.notify(fail("Cannot start the editor: " .. tostring(spawn_err))) end
-	if not status or not status.success then return api.notify(fail("The editor failed, so nothing was staged")) end
+	if not edited(api, target) then return end
 	local after = api.stat_at(Url(target))
 	if not after or after.is_dir or after.is_link then return api.notify(fail("The editor left no regular file to stage")) end
 	-- An editor can keep the modification time when it rewrites a file in place.
@@ -309,6 +380,12 @@ function A:stage(api, archive, additions)
 	state_set("drafts", archive, draft)
 	api.invalidate(archive)
 	ya.emit("refresh", {})
+	return true
+end
+
+-- Stages changes to the selected members and drops the selection, whose names may be gone.
+function A:stage_selected(api, archive, changes)
+	if self:stage(api, archive, changes) then ya.emit("escape", { select = true }) end
 end
 
 function A:add(api, archive, prefix, replace)
@@ -339,17 +416,40 @@ function A:search(api, archive)
 	if not record then return api.notify(err) end
 	local query = input("Search archive filenames")
 	if not query then return end
-	local matches = api.search_entries(archive, query)
-	if #matches == 0 then return ya.notify { title = "Zippity", content = "No matching members.", timeout = 4 } end
+	local matches = {}
+	for i, path in ipairs(api.search_entries(archive, query)) do matches[i] = { path = path, desc = path } end
+	return self:pick(archive, matches)
+end
+
+-- Searches the data of every member for text, and reveals the one the user picks.
+function A:search_text(api, archive)
+	local record, err = api.load(archive)
+	if not record then return api.notify(err) end
+	if self:dirty(archive) or self:dirty(record.source.archive) then
+		return api.notify(fail("Save or discard the pending changes first"))
+	end
+	if record.encrypted and not api.password(archive) and not api.prompt(archive) then return end
+	local text = input("Search inside files")
+	if not text or text == "" then return end
+	local result, search_err = working(api, "SEARCH", { op = "search", archive = record.source.archive, revision = record.source.revision,
+		password = api.password(archive), text = text, cache = record.cache })
+	if not result then return api.notify(search_err) end
+	for _, match in ipairs(result.matches) do match.desc = match.path .. ":" .. match.line end
+	return self:pick(archive, result.matches)
+end
+
+-- Shows members in pages of twenty and reveals the chosen one.
+function A:pick(archive, matches)
+	if #matches == 0 then return ya.notify { title = "Zippity", content = "No matching members.", level = "info", timeout = 4 } end
 	local keys = { "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j" }
 	local page = 0
 	while true do
 		local cands, paths = {}, {}
 		for i = 1, 20 do
-			local path = matches[page * 20 + i]
-			if not path then break end
-			cands[#cands + 1] = { on = keys[i], desc = path }
-			paths[#paths + 1] = path
+			local match = matches[page * 20 + i]
+			if not match then break end
+			cands[#cands + 1] = { on = keys[i], desc = match.desc }
+			paths[#paths + 1] = match.path
 		end
 		local previous = #cands + 1
 		cands[previous] = { on = "p", desc = "Previous results" }
@@ -525,18 +625,27 @@ function A:entry(api, action)
 		local choice = ya.which { cands = {
 			{ on = "f", desc = "Search all member names" }, { on = "t", desc = "Check archive integrity" },
 			{ on = "e", desc = "Begin edit session" }, { on = "a", desc = "Add yanked local files" },
-			{ on = "r", desc = "Rename hovered member" }, { on = "d", desc = "Stage selected member deletion" },
+			{ on = "r", desc = "Rename hovered or selected" }, { on = "d", desc = "Stage selected member deletion" },
 			{ on = "p", desc = "Replace hovered member with yanked file" }, { on = "s", desc = "Save pending changes" },
 			{ on = "x", desc = "Discard pending changes" }, { on = "m", desc = "Toggle extraction metadata preservation" },
 			{ on = "k", desc = "Toggle partial copies of damaged members" }, { on = "c", desc = "Save as a new archive" },
 			{ on = "n", desc = "Choose the encoding of old member names" }, { on = "v", desc = "Edit hovered member in $EDITOR" },
+			{ on = "g", desc = "Search inside files" }, { on = "o", desc = "Extract members by pattern" },
 		} }
 		if not choice then return end
-		action = ({ "search", "check", "edit", "add", "rename", "delete", "replace", "save", "discard", "metadata", "damaged", "save_as", "names", "edit-member" })[choice]
+		action = ({ "search", "check", "edit", "add", "rename", "delete", "replace", "save", "discard", "metadata", "damaged", "save_as", "names", "edit-member", "search-text", "extract-matching" })[choice]
 	end
 	if action == "save_as" then return self:save_as(api, archive) end
 	if action == "names" then return self:names(api, archive) end
 	if action == "search" then return self:search(api, archive) end
+	if action == "search-text" then return self:search_text(api, archive) end
+	if action == "extract-matching" then
+		if not api.is_archive(cwd) then return api.extract_matching(api.selection()) end
+		-- Inside an archive, the folder of the outermost one is where relative paths start.
+		local outer = archive
+		while state_get("nested", outer) do outer = state_get("nested", outer).parent_archive end
+		return api.extract_matching({ Url(archive) }, Url(outer).parent)
+	end
 	if action == "edit" then return self:edit(api, archive) end
 	if action == "save" then return self:save(api, archive) end
 	if action == "discard" then
@@ -568,6 +677,17 @@ function A:entry(api, action)
 	if action == "edit-member" then return self:edit_member(api, archive, hovered) end
 	if action == "replace" then return self:add(api, archive, "", member) end
 	if action == "rename" then
+		local paths = {}
+		for _, url in ipairs((api.selection())) do
+			local owner, path = api.address(url)
+			-- A selection left in another folder says nothing about this archive.
+			if api.is_archive(url) and owner == archive then paths[#paths + 1] = path end
+		end
+		if #paths > 1 then
+			table.sort(paths)
+			return self:rename_many(api, archive, paths)
+		end
+		member = paths[1] or member
 		local target = input("New member path", member)
 		if target then return self:stage(api, archive, { { kind = "rename", from = member, to = target } }) end
 	end
@@ -580,7 +700,7 @@ function A:entry(api, action)
 			if owner ~= archive then return api.notify(fail("Select members from this archive only")) end
 			changes[#changes + 1] = { kind = "delete", path = path }
 		end
-		if ya.confirm { pos = { "center", w = 55, h = 8 }, title = "Stage archive deletion?", body = "The source changes only after Save." } then self:stage(api, archive, changes) end
+		if ya.confirm { pos = { "center", w = 55, h = 8 }, title = "Stage archive deletion?", body = "The source changes only after Save." } then self:stage_selected(api, archive, changes) end
 	end
 end
 

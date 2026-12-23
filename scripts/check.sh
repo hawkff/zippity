@@ -12,6 +12,7 @@ python3 tests/writes.py
 python3 tests/tar_writes.py
 python3 tests/names.py
 python3 tests/reader.py
+python3 tests/search.py
 python3 tests/cancel_copy.py
 python3 tests/salvage.py
 python3 tests/yazi_smoke.py

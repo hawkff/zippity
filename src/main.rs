@@ -30,10 +30,23 @@ use error::{Error, Result};
 
 static CANCELLED: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 
+static COMMITTED: AtomicBool = AtomicBool::new(false);
+
 fn cancelled() -> bool {
-    CANCELLED
-        .get()
-        .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    !COMMITTED.load(Ordering::Relaxed)
+        && CANCELLED
+            .get()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+/// The last moment to cancel, right before a result replaces the user's file. What follows
+/// runs to its end, so that a finished save is never reported as cancelled.
+fn commit() -> Result<()> {
+    if cancelled() {
+        return Err(Error::new("cancelled", "Archive operation cancelled"));
+    }
+    COMMITTED.store(true, Ordering::Relaxed);
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -127,6 +140,14 @@ enum Request {
         member: String,
         cache: Option<PathBuf>,
     },
+    /// The members whose data holds `text`.
+    Search {
+        archive: PathBuf,
+        revision: String,
+        password: Option<String>,
+        text: String,
+        cache: Option<PathBuf>,
+    },
     Copy {
         archive: PathBuf,
         member: String,
@@ -178,7 +199,7 @@ fn main() -> ExitCode {
         }
         if argument == "--help" || argument == "-h" {
             println!(
-                "zippity: archive browsing and transactional management for Yazi\n\nSend one JSON request on stdin. Operations include list, check, copy, stage, plan, apply, create, and cache management.\n--serve starts a private session reader.\nPasswords belong in stdin, never command-line arguments.\nRequires 7zz; RAR writing also requires a separately installed rar."
+                "zippity: archive browsing and transactional management for Yazi\n\nSend one JSON request on stdin. Operations include list, check, search, copy, stage, plan, apply, create, and cache management.\n--serve starts a private session reader.\nPasswords belong in stdin, never command-line arguments.\nRequires 7zz; RAR writing also requires a separately installed rar."
             );
             return ExitCode::SUCCESS;
         }
@@ -449,6 +470,19 @@ fn execute() -> Result<()> {
             engine::verify(&archive, &revision, password.as_deref())?;
             reply(&json!({ "verified":true }))
         }
+        Request::Search {
+            archive,
+            revision,
+            password,
+            text,
+            cache,
+        } => reply(&engine::search(
+            &archive,
+            &revision,
+            password.as_deref(),
+            &text,
+            cache.as_deref(),
+        )?),
         Request::Copy {
             archive,
             member,
@@ -479,6 +513,9 @@ fn execute() -> Result<()> {
             )?;
             if !report.skipped.is_empty() {
                 return Err(engine::link_unreadable());
+            }
+            if !report.undecodable.is_empty() {
+                return Err(error::undecodable(report.undecodable));
             }
             if !report.damaged.is_empty() || !report.lost.is_empty() {
                 return Err(Error::new(

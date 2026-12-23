@@ -7,6 +7,8 @@ prepend_keymap = [
   { on = "<Left>", run = "plugin zippity -- leave", desc = "Leave folder or nested archive" },
   { on = "<A-a>", run = "plugin zippity -- menu", desc = "Archive actions" },
   { on = "<A-f>", run = "plugin zippity -- search", desc = "Search archive member paths" },
+  { on = "<A-g>", run = "plugin zippity -- search-text", desc = "Search inside archive members" },
+  { on = "<A-c>", run = "plugin zippity -- cancel", desc = "Cancel a running archive operation" },
   { on = "<A-t>", run = "plugin zippity -- check", desc = "Verify archive integrity" },
   { on = "<A-e>", run = "plugin zippity -- edit", desc = "Begin archive edit session" },
   { on = "<A-s>", run = "plugin zippity -- save", desc = "Save archive changes" },

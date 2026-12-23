@@ -280,6 +280,37 @@ with tempfile.TemporaryDirectory() as temporary:
     request({'op':'copy','archive':str(damaged),'revision':revision,'member':'b.txt','destination':str(root / 'single-b.txt')}, success=False)
     assert not (root / 'alone-b.txt').exists() and not (root / 'single-b.txt').exists()
 
+    # 7zz names the members it cannot decode and writes nothing for them. They are reported on
+    # their own, and one more pass finds the others, however many there are.
+    odd = root / 'undecodable.zip'
+    contents = {f'{number:03}.txt': f'member {number}\n' * 3 for number in range(200)}
+    with zipfile.ZipFile(odd, 'w') as archive:
+        for name, content in contents.items():
+            archive.writestr(name, content)
+    patched, strange = bytearray(odd.read_bytes()), {name for number, name in enumerate(contents) if number % 2 == 0}
+    with zipfile.ZipFile(odd) as archive:
+        places = {info.filename: info.header_offset + 8 for info in archive.infolist()}
+        at = archive.start_dir
+        for info in archive.infolist():
+            if info.filename in strange:
+                for method in (places[info.filename], at + 10):
+                    patched[method:method + 2] = (77).to_bytes(2, 'little')
+            at += 46 + len(info.filename)
+    odd.write_bytes(bytes(patched))
+    revision = json.loads(request({'op':'list','archive':str(odd)}).stdout)['source']['revision']
+    output = root / 'undecodable'
+    output.mkdir()
+    log.write_text('')
+    result = request({'op':'copy_many','archive':str(odd),'revision':revision,
+        'files':[{'member':name,'destination':str(output / name)} for name in contents]}, env=env)
+    report = json.loads(result.stdout.splitlines()[-1])
+    assert set(report['undecodable']) == strange and report['damaged'] == report['lost'] == [], report
+    assert {path.name: path.read_text() for path in output.iterdir()} == {name: text for name, text in contents.items() if name not in strange}
+    assert log.read_text().split().count('x') == 2, log.read_text()
+    for failing in ({'op':'copy','member':'000.txt','destination':str(root / 'odd.txt')}, {'op':'check'}):
+        error = json.loads(request({**failing,'archive':str(odd),'revision':revision}, success=False).stderr)
+        assert error['kind'] == 'damaged' and 'cannot decode the compression method' in error['message'], error
+
     # A bad CRC inside a solid 7z or RAR stream leaves the members after it intact.
     solid = root / 'solid-input'
     solid.mkdir()
