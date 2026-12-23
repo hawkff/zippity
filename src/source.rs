@@ -173,15 +173,20 @@ impl Source {
         })
     }
 
-    /// Checks the volumes again. Their format cannot change while they stay the same.
-    pub fn unchanged(&self) -> Result<()> {
-        if revision(&volumes(&self.archive)?.0) != self.revision {
+    /// Refuses a request made for another revision of the archive.
+    pub fn expect(&self, revision: &str) -> Result<()> {
+        if self.revision != revision {
             return Err(Error::new(
                 "changed",
-                "Archive volumes changed; reopen the archive",
+                "Archive changed; discard any pending edits and reopen it",
             ));
         }
         Ok(())
+    }
+
+    /// Checks the volumes again. Their format cannot change while they stay the same.
+    pub fn unchanged(&self) -> Result<()> {
+        self.expect(&revision(&volumes(&self.archive)?.0))
     }
 
     pub fn check_destination(&self, destination: &Path) -> Result<()> {
@@ -210,14 +215,17 @@ fn revision(volumes: &[Volume]) -> String {
     format!("{:016x}", hasher.finish())
 }
 
+/// The folder that holds `path`.
+pub fn folder(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
 /// The volumes of the set `path` belongs to, first volume first, and whether its name
 /// follows a volume scheme.
 fn volumes(path: &Path) -> Result<(Vec<Volume>, bool)> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let parent = parent.canonicalize()?;
+    let parent = folder(path).canonicalize()?;
     let name = path
         .file_name()
         .and_then(|n| n.to_str())

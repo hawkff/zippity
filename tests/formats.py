@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 import collections
 import gzip
-import io
 import json
 import os
 from pathlib import Path
@@ -146,6 +145,43 @@ with tempfile.TemporaryDirectory() as temporary:
         calls = collections.Counter(log.read_text().split())
         assert calls == {'l': 1, 'x': 3 if suffix == 'tar.gz' else 1}, (suffix, calls)
         assert set(named.read_text().split()) == {'0'}, (suffix, named.read_text())
+    # A folder whose every file is selected goes to 7zz by its own name, since 7zz compares
+    # each item of the archive with every name given in its folder. A folder holding a link or
+    # an unselected file keeps its files' names, and so does an archive that hides a member.
+    os.symlink('equal-b.txt', selection / 'folder2' / 'link')
+    archives = {name: root / ('named.' + name) for name in ('zip', '7z', 'tar.gz', 'dotted.tar.gz')}
+    for name in ('zip', '7z'):
+        subprocess.run(['7zz', 'a', '-snl', str(archives[name]), 'folder0', 'folder1', 'folder2'], cwd=selection, check=True, capture_output=True)
+    for name, prefix in (('tar.gz', ''), ('dotted.tar.gz', './')):
+        with tarfile.open(archives[name], 'w:gz') as archive:
+            for folder in ('folder0', 'folder1', 'folder2'):
+                archive.add(selection / folder, arcname=prefix + folder)
+    under = lambda *folders: [member for member in members if member.startswith(tuple(folder + '/' for folder in folders))]
+    for name, archive in archives.items():
+        revision = json.loads(request({'op':'list','archive':str(archive)}).stdout)['source']['revision']
+        for picked, names in ((under('folder1'), 1), (under('folder0', 'folder1'), 2), (under('folder1')[1:], len(under('folder1')) - 1),
+                (under('folder1', 'folder2'), 1 + len(under('folder2')))):
+            output = root / f'picked-{name}-{names}'
+            for folder in ('folder0', 'folder1', 'folder2'):
+                (output / folder).mkdir(parents=True)
+            named.write_text('')
+            result = request({'op':'copy_many','archive':str(archive),'revision':revision,
+                'files':[{'member':member,'destination':str(output / member)} for member in reversed(picked)]}, env=env)
+            report = json.loads(result.stdout.splitlines()[-1])
+            assert report['damaged'] == report['lost'] == [] and max(map(int, named.read_text().split())) == names, (name, names, report, named.read_text())
+            copied = sorted(str(path.relative_to(output)) for path in output.rglob('*') if path.is_file())
+            assert copied == picked and all((output / member).read_bytes() == (selection / member).read_bytes() for member in picked), (name, copied)
+    (selection / 'folder2' / 'link').unlink()
+    # 7zz prints a line break in a name as an underscore, so only a pass without names finds
+    # such a member, as when it is the only one.
+    broken = root / 'broken-name.zip'
+    with zipfile.ZipFile(broken, 'w') as archive:
+        archive.writestr('two\nlines.txt', 'found\n')
+    index = json.loads(request({'op':'list','archive':str(broken)}).stdout)
+    assert [entry['path'] for entry in index['entries']] == ['two_lines.txt'], index['entries']
+    request({'op':'copy_many','archive':str(broken),'revision':index['source']['revision'],
+        'files':[{'member':'two_lines.txt','destination':str(root / 'two_lines.txt')}]})
+    assert (root / 'two_lines.txt').read_text() == 'found\n'
     # Properties count a member, a folder with what lies below it, or the whole archive.
     # A solid 7z block and a compressed tar stream do not tell what one member takes.
     sizes = {member: (selection / member).stat().st_size for member in members}

@@ -8,19 +8,8 @@ import subprocess
 import tempfile
 import zipfile
 
-BINARY = Path(__file__).resolve().parents[1] / 'target/debug/zippity'
+from common import call, content
 
-def call(op, good=True, env=None, **values):
-    result = subprocess.run([BINARY], input=json.dumps({'op':op, **values}).encode(), capture_output=True, timeout=90, env=env)
-    assert (result.returncode == 0) == good, (op, result.stderr.decode())
-    # Copies print progress lines before their result.
-    return json.loads(result.stdout.splitlines()[-1]) if good else json.loads(result.stderr)
-
-def content(archive, revision, member, password=None):
-    """What a member holds, copied out."""
-    with tempfile.TemporaryDirectory() as out:
-        call('copy', archive=str(archive), revision=revision, member=member, password=password, destination=str(Path(out) / 'member'))
-        return (Path(out) / 'member').read_bytes()
 
 with tempfile.TemporaryDirectory() as temporary:
     root = Path(temporary)
@@ -372,4 +361,11 @@ with tempfile.TemporaryDirectory() as temporary:
     assert copied.stat().st_mode & 0o7777 == 0o751
     call('copy_input', **request, overwrite=True, preserve_metadata=True)
     assert copied.stat().st_mode & 0o7777 == 0o640 and abs(copied.stat().st_mtime - 1_600_000_000) < 1
+    # An added link is no file to copy or read: its target lies outside the archive.
+    pointer = root / 'pointer'
+    os.symlink(replacement, pointer)
+    linked = call('stage', sources=[str(pointer)])[0]
+    copied.unlink()
+    assert call('copy_input', good=False, **{**request, 'change': linked})['kind'] == 'unsupported' and not copied.exists()
+    assert call('read_input', good=False, change=linked, offset=0, length=10)['kind'] == 'unsupported'
     print('Creation, encryption, split sets, batched saves, retained folders, and conflict protection passed')

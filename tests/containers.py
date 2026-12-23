@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """Packages, installers, and disk images that 7zz reads, built with their own tools."""
 
-import gzip
-import json
 import os
 from pathlib import Path
 import shutil
@@ -12,8 +10,9 @@ import sys
 import tempfile
 import zlib
 
+from common import call
+
 REPO = Path(__file__).resolve().parents[1]
-BINARY = REPO / 'target/debug/zippity'
 # CI installs every fixture tool for its platform and sets this, so nothing is skipped there.
 STRICT = os.environ.get('ZIPPITY_STRICT_FIXTURES') == '1'
 PLATFORM = 'darwin' if sys.platform == 'darwin' else 'linux'
@@ -22,9 +21,7 @@ ROOT_TEXT, INNER_TEXT = 'hello from the root\n', 'nested file\n'
 
 
 def helper(value, success=True):
-    output = subprocess.run([BINARY], input=json.dumps(value).encode(), capture_output=True, timeout=120)
-    assert (output.returncode == 0) == success, (value, output.stderr.decode())
-    return json.loads((output.stdout if success else output.stderr).splitlines()[-1])
+    return call(good=success, **value)
 
 
 def run(*command, cwd=None):

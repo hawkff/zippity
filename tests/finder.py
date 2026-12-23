@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """macOS Finder metadata stays out of listings and moves with its members. On macOS,
 archives keep Finder tags without other attributes, and extraction applies them."""
-import json
 from pathlib import Path
 import plistlib
 import shutil
@@ -10,20 +9,9 @@ import sys
 import tempfile
 import zipfile
 
-BINARY = Path(__file__).resolve().parents[1] / 'target/debug/zippity'
+from common import call, stored
+
 TAGS = 'com.apple.metadata:_kMDItemUserTags'
-
-
-def call(op, good=True, **values):
-    result = subprocess.run([BINARY], input=json.dumps({'op': op, **values}).encode(), capture_output=True, timeout=90)
-    assert (result.returncode == 0) == good, (op, result.stderr.decode())
-    return json.loads(result.stdout.splitlines()[-1]) if good else json.loads(result.stderr)
-
-
-def stored(archive):
-    """Member names as the archive stores them, folders included."""
-    listing = subprocess.run(['7zz', 'l', '-slt', '-ba', str(archive)], capture_output=True, text=True, check=True).stdout
-    return sorted(line[len('Path = '):] for line in listing.splitlines() if line.startswith('Path = '))
 
 
 def shown(archive):
@@ -108,6 +96,16 @@ with tempfile.TemporaryDirectory() as temporary:
     call('apply', archive=str(orphans), revision=revision, changes=changes)
     assert shown(orphans) == {'b': True, 'c': True} and {'._b', '._c'} <= set(stored(orphans))
 
+    # An added `__MACOSX/a` is no member called `a`, whose metadata stays.
+    kept = root / 'kept.zip'
+    with zipfile.ZipFile(kept, 'w') as out:
+        out.writestr('a/1.txt', '1\n')
+        out.writestr('__MACOSX/._a', 'metadata of a')
+    (root / '__MACOSX' / 'a').mkdir(parents=True)
+    revision = call('list', archive=str(kept))['source']['revision']
+    call('apply', archive=str(kept), revision=revision, changes=call('stage', sources=[str(root / '__MACOSX')]))
+    assert '__MACOSX/._a' in stored(kept), stored(kept)
+
     # Save As copies the metadata as it is stored.
     result = call('convert', archive=str(finder), revision=index['source']['revision'],
         destination=str(root / 'finder.7z'), format='7z', options={'level': 5})
@@ -160,4 +158,9 @@ with tempfile.TemporaryDirectory() as temporary:
         revision = call('list', archive=str(made))['source']['revision']
         call('apply', archive=str(made), revision=revision, changes=call('stage', sources=[str(extra)]))
         assert '__MACOSX/._extra.txt' in stored(made) and shown(made)['extra.txt']
+        # A save writes a new file, which keeps the tags of the archive itself.
+        tag(made, 'Purple\n3')
+        revision = call('list', archive=str(made))['source']['revision']
+        call('apply', archive=str(made), revision=revision, changes=[{'kind': 'delete', 'path': 'extra.txt'}])
+        assert tags(made) == ['Purple\n3']
     print('Finder metadata stays out of listings, moves with its members, and is kept on macOS')

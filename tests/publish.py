@@ -3,7 +3,6 @@
 volumes on macOS give a file another number once it holds data, and can neither rename
 without replacing nor link; extraction, creation, and saves work there all the same, and
 still take only free names."""
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -11,7 +10,7 @@ import sys
 import tempfile
 import zipfile
 
-BINARY = Path(__file__).resolve().parents[1] / 'target/debug/zippity'
+from common import call, stored
 
 
 # Lists one member. Before it writes that member, it moves the destination folder away and
@@ -34,21 +33,9 @@ sys.stdout.buffer.write(b'hello'[:size])
 '''
 
 
-def call(op, good=True, env=None, **values):
-    result = subprocess.run([BINARY], input=json.dumps({'op': op, **values}).encode(), capture_output=True, timeout=120, env=env)
-    assert (result.returncode == 0) == good, (op, result.stderr.decode())
-    return json.loads(result.stdout.splitlines()[-1]) if good else json.loads(result.stderr)
-
-
 def names(folder):
     """What a folder holds, without the AppleDouble files macOS may add on FAT volumes."""
     return sorted(path.name for path in folder.iterdir() if not path.name.startswith('._'))
-
-
-def stored(archive):
-    """Member names as the archive stores them."""
-    listing = subprocess.run(['7zz', 'l', '-slt', '-ba', str(archive)], capture_output=True, text=True, check=True).stdout
-    return sorted(line[len('Path = '):] for line in listing.splitlines() if line.startswith('Path = '))
 
 
 with tempfile.TemporaryDirectory() as temporary:

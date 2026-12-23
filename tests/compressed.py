@@ -4,27 +4,24 @@
 import bz2
 import gzip
 import io
-import json
 import lzma
 import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tarfile
 import tempfile
 
+from common import call
+
 REPO = Path(__file__).resolve().parents[1]
-BINARY = REPO / 'target/debug/zippity'
 # CI installs every tool and sets this, so nothing is skipped there.
 STRICT = os.environ.get('ZIPPITY_STRICT_FIXTURES') == '1'
 TEXT = b'compressed notes, long enough to compress a little: ' + b'abc' * 40 + b'\n'
 
 
 def helper(value, success=True):
-    output = subprocess.run([BINARY], input=json.dumps(value).encode(), capture_output=True, timeout=60)
-    assert (output.returncode == 0) == success, (value, output.stderr.decode())
-    return json.loads((output.stdout if success else output.stderr).splitlines()[-1])
+    return call(good=success, **value)
 
 
 def tool(name):

@@ -56,14 +56,6 @@ local function working(api, label, request)
 	api.progress(shown)
 	return result, err
 end
-local function load(api, archive)
-	for _ = 1, 3 do
-		local value, err = api.ensure(archive)
-		if value or err.kind ~= "password" then return value, err end
-		if not api.prompt(archive) then return nil, { kind = "cancelled", message = "Cancelled" } end
-	end
-	return nil, fail("Cannot unlock the archive")
-end
 
 function A:is_nested(archive) return state_get("nested", archive) ~= nil end
 
@@ -174,7 +166,7 @@ function A:enter_nested(api, url)
 	local visible = tostring(url.path)
 	state_set("nested", visible, { path = path, parent = tostring(url), parent_archive = item.archive,
 		revision = item.record.source.revision, edit_time = item.record.edit_time or 0, depth = depth })
-	local record, open_err = load(api, visible)
+	local record, open_err = api.load(visible)
 	if not record then state_set("nested", visible); return api.notify(open_err) end
 	api.announce(record)
 	ya.emit("cd", { Url("zippity://archive/" .. visible) })
@@ -243,7 +235,7 @@ end
 
 function A:edit(api, archive)
 	if self:is_nested(archive) then return api.notify(fail("Nested archives are read-only; extract them before editing")) end
-	local record, err = load(api, archive)
+	local record, err = api.load(archive)
 	if not record then return api.notify(err) end
 	local format = record.source.format
 	if #record.source.volumes ~= 1 or not EDITABLE[format] then
@@ -343,7 +335,7 @@ function A:paste_into(api, cwd)
 end
 
 function A:search(api, archive)
-	local record, err = load(api, archive)
+	local record, err = api.load(archive)
 	if not record then return api.notify(err) end
 	local query = input("Search archive filenames")
 	if not query then return end
@@ -500,7 +492,7 @@ end
 -- Writes every member into a new archive: another format, a new or no password, or a copy.
 function A:save_as(api, archive)
 	if self:is_nested(archive) then return api.notify(fail("Nested archives are read-only; extract them before saving a copy")) end
-	local record, err = load(api, archive)
+	local record, err = api.load(archive)
 	if not record then return api.notify(err) end
 	-- A draft is kept under the archive's resolved path, as when it was opened through a link.
 	if self:dirty(archive) or self:dirty(record.source.archive) then
@@ -560,7 +552,7 @@ function A:entry(api, action)
 		return ya.notify { title = "Zippity", content = enabled and "Paste saves what it can decode of a damaged member as name.damaged. Those copies are not verified."
 			or "Paste skips damaged members without partial copies.", level = "info", timeout = 5 }
 	end
-	local record, err = load(api, archive)
+	local record, err = api.load(archive)
 	if not record then return api.notify(err) end
 	if action == "check" then
 		local _, check_err = working(api, "VERIFY", { op = "check", archive = record.source.archive, revision = record.source.revision, password = api.password(archive) })

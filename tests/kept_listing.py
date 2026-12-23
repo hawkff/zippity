@@ -2,21 +2,13 @@
 """A listing kept in a private member cache stands in for listing the archive again until
 the archive changes. Listings that need a password, and folders zippity did not make, are
 left alone."""
-import json
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import tempfile
 import zipfile
 
-BINARY = Path(__file__).resolve().parents[1] / 'target/debug/zippity'
-
-
-def call(op, env=None, **values):
-    result = subprocess.run([BINARY], input=json.dumps({'op': op, **values}).encode(), capture_output=True, timeout=90, env=env)
-    assert result.returncode == 0, (op, result.stderr.decode())
-    return json.loads(result.stdout.splitlines()[-1])
+from common import call
 
 
 with tempfile.TemporaryDirectory() as temporary:

@@ -104,6 +104,15 @@ with tempfile.TemporaryDirectory(prefix='zippity-bench-') as temporary:
         row(f'check {kind}',
             best(lambda: helper({'op': 'check', 'archive': str(archive), 'revision': index['source']['revision']})),
             best(lambda: zz('t', str(archive))), factor=2.5)
+    # One big folder of an archive that holds more: a name for each file would cost 7zz the
+    # square of their number.
+    flat, photos = root / 'flat.zip', [f'photos/{number:05}.txt' for number in range(20000)]
+    with zipfile.ZipFile(flat, 'w') as archive:
+        for name in [*photos, 'other.txt']:
+            archive.writestr(name, name * 10)
+    index = helper({'op': 'list', 'archive': str(flat)})
+    row('extract zip, one folder of 20000', best(lambda: copy_many(flat, index, photos), lambda: folders(index)),
+        best(lambda: zz('x', f'-o{out}', str(flat), '-i!photos'), clean), factor=4, allowance=0.2)
     index = helper({'op': 'list', 'archive': str(big)})
     row('extract 128 MiB member', best(lambda: copy_many(big, index, ['big.bin']), clean),
         best(lambda: zz('x', f'-o{out}', str(big)), clean), factor=4, allowance=0.1)

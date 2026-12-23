@@ -16,24 +16,23 @@ use crate::{
     finder,
     listing::{self, Entry},
     process,
-    source::Format,
+    source::{Format, folder},
 };
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Change {
-    Delete {
-        path: String,
-    },
-    Rename {
-        from: String,
-        to: String,
-    },
-    Put {
-        path: String,
-        source: PathBuf,
-        stamp: String,
-    },
+    Delete { path: String },
+    Rename { from: String, to: String },
+    Put(Put),
+}
+
+/// A local file, folder, or link to add at `path`, as it was when it was staged.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Put {
+    pub path: String,
+    pub source: PathBuf,
+    pub stamp: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -45,7 +44,7 @@ pub struct Planned {
     pub stamp: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Options {
     #[serde(default = "normal_compression")]
@@ -179,26 +178,21 @@ fn input_stamp(path: &Path) -> Result<String> {
     Ok(format!("{:016x}", hash.finish()))
 }
 
-pub fn validate_input(change: &Change) -> Result<Entry> {
-    let Change::Put {
-        path,
-        source,
-        stamp,
-    } = change
-    else {
-        return Err(Error::new("request", "Expected an added file"));
-    };
-    input_entry(path, source, stamp)
+impl Put {
+    /// What the archive will hold, unless the input changed since it was staged.
+    pub fn entry(&self) -> Result<Entry> {
+        listing::validate_path(&self.path)?;
+        if input_stamp(&self.source)? != self.stamp {
+            return Err(Error::new(
+                "changed",
+                "An added file changed; add it again before saving",
+            ));
+        }
+        input_entry(&self.path, &self.source)
+    }
 }
 
-fn input_entry(path: &str, source: &Path, stamp: &str) -> Result<Entry> {
-    listing::validate_path(path)?;
-    if input_stamp(source)? != stamp {
-        return Err(Error::new(
-            "changed",
-            "An added file changed; add it again before saving",
-        ));
-    }
+fn input_entry(path: &str, source: &Path) -> Result<Entry> {
     let meta = fs::symlink_metadata(source)?;
     let link = if meta.file_type().is_symlink() {
         let target = fs::read_link(source)?;
@@ -213,14 +207,12 @@ fn input_entry(path: &str, source: &Path, stamp: &str) -> Result<Entry> {
         path: path.into(),
         original_path: path.into(),
         directory: meta.is_dir(),
-        implicit_directory: false,
         // A link is stored with its target, and has no data of its own.
         size: if meta.is_dir() || link.is_some() {
             0
         } else {
             meta.len()
         },
-        encrypted: false,
         modified: meta
             .modified()
             .ok()
@@ -228,23 +220,18 @@ fn input_entry(path: &str, source: &Path, stamp: &str) -> Result<Entry> {
             .map(|d| d.as_secs_f64()),
         mode: Some(meta.mode() & 0o777),
         link,
-        finder: false,
-        position: 0,
-        unknown_size: false,
-        crc: None,
-        packed: None,
-        group: None,
+        ..Entry::default()
     })
 }
 
 /// Lists local inputs for an archive. `skip_finder_files` leaves out Finder metadata files
 /// found inside folders; archive members copied out for Save As keep theirs.
-pub fn stage(sources: &[PathBuf], prefix: &str, skip_finder_files: bool) -> Result<Vec<Change>> {
+pub fn stage(sources: &[PathBuf], prefix: &str, skip_finder_files: bool) -> Result<Vec<Put>> {
     if !prefix.is_empty() {
         listing::validate_path(prefix)?;
     }
     let mut changes = Vec::new();
-    fn visit(source: &Path, path: String, skip: bool, changes: &mut Vec<Change>) -> Result<()> {
+    fn visit(source: &Path, path: String, skip: bool, changes: &mut Vec<Put>) -> Result<()> {
         listing::validate_path(&path)?;
         let stamp = input_stamp(source)?;
         // A link is kept as a link, so only its folder is resolved.
@@ -252,15 +239,11 @@ pub fn stage(sources: &[PathBuf], prefix: &str, skip_finder_files: bool) -> Resu
             let name = source
                 .file_name()
                 .ok_or_else(|| Error::new("unsupported", "Input needs a filename"))?;
-            let parent = source
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            parent.canonicalize()?.join(name)
+            folder(source).canonicalize()?.join(name)
         } else {
             source.canonicalize()?
         };
-        changes.push(Change::Put {
+        changes.push(Put {
             path: path.clone(),
             source: source.clone(),
             stamp,
@@ -329,7 +312,9 @@ pub fn plan(index: &engine::Index, changes: &[Change]) -> Result<Vec<Planned>> {
         .entries
         .iter()
         .cloned()
-        .map(|entry| {
+        .map(|mut entry| {
+            // The plugin shows none of these for an edit session.
+            (entry.crc, entry.packed, entry.group) = (None, None, None);
             (
                 entry.path.clone(),
                 Planned {
@@ -385,12 +370,8 @@ pub fn plan(index: &engine::Index, changes: &[Change]) -> Result<Vec<Planned>> {
                 }
                 to.as_str()
             }
-            Change::Put {
-                path,
-                source,
-                stamp,
-            } => {
-                let entry = input_entry(path, source, stamp)?;
+            Change::Put(put) => {
+                let (path, entry) = (&put.path, put.entry()?);
                 if entries
                     .get(path)
                     .is_some_and(|old| old.entry.directory != entry.directory)
@@ -405,8 +386,8 @@ pub fn plan(index: &engine::Index, changes: &[Change]) -> Result<Vec<Planned>> {
                     Planned {
                         entry,
                         origin: None,
-                        input: Some(source.clone()),
-                        stamp: Some(stamp.clone()),
+                        input: Some(put.source.clone()),
+                        stamp: Some(put.stamp.clone()),
                     },
                 );
                 path.as_str()
@@ -422,23 +403,7 @@ pub fn plan(index: &engine::Index, changes: &[Change]) -> Result<Vec<Planned>> {
                 ));
             }
             entries.entry(parent.into()).or_insert_with(|| Planned {
-                entry: Entry {
-                    path: parent.into(),
-                    original_path: parent.into(),
-                    directory: true,
-                    implicit_directory: true,
-                    size: 0,
-                    encrypted: false,
-                    modified: None,
-                    mode: None,
-                    link: None,
-                    finder: false,
-                    position: 0,
-                    unknown_size: false,
-                    crc: None,
-                    packed: None,
-                    group: None,
-                },
+                entry: Entry::implied(parent),
                 origin: None,
                 input: None,
                 stamp: None,
@@ -730,48 +695,18 @@ fn base_command(format: Format, action: &str) -> Command {
     command
 }
 
-fn prepare_file(change: &Change, staging: &Path) -> Result<PathBuf> {
-    let Change::Put {
-        path,
-        source,
-        stamp,
-    } = change
-    else {
-        return Err(Error::new("request", "Expected an added file"));
-    };
-    let entry = input_entry(path, source, stamp)?;
-    let target = staging.join(path);
-    fs::create_dir_all(target.parent().expect("staged member parent"))?;
-    if let Some(link) = &entry.link {
-        std::os::unix::fs::symlink(link, &target)?;
-    } else if entry.directory {
-        fs::create_dir(&target)?;
-    } else {
-        fs::copy(source, &target)?;
-    }
-    if input_stamp(source)? != *stamp {
-        return Err(Error::new("changed", "Input changed while staging"));
-    }
-    // Opening a link would reach its target, whose metadata is not the archive's business.
-    if entry.link.is_none() {
-        engine::apply_metadata(&fs::File::open(&target)?, &entry)?;
-    }
-    Ok(target)
-}
-
+/// Copies `changes` into the private folder `inputs`, with their metadata, and returns the
+/// names to add. The folders get theirs at the end, since writing into one changes its time.
 fn prepare_inputs<'a>(
-    changes: impl Iterator<Item = &'a Change>,
+    changes: impl IntoIterator<Item = &'a Put>,
     inputs: &Path,
 ) -> Result<(StagedDirectories, Vec<String>)> {
-    let changes: Vec<_> = changes.collect();
+    let changes: Vec<_> = changes.into_iter().collect();
     let mut directories = StagedDirectories(Vec::new());
     let mut names = Vec::new();
     for change in &changes {
-        let Change::Put { path, .. } = change else {
-            return Err(Error::new("request", "Expected an added file"));
-        };
-        let entry = validate_input(change)?;
-        let target = inputs.join(path);
+        let entry = change.entry()?;
+        let target = inputs.join(&change.path);
         if fs::symlink_metadata(&target).is_ok() {
             return Err(Error::new(
                 "conflict",
@@ -782,28 +717,41 @@ fn prepare_inputs<'a>(
             fs::create_dir_all(&target)?;
             directories.0.push(target);
         } else {
-            prepare_file(change, inputs)?;
+            fs::create_dir_all(folder(&target))?;
+            if let Some(link) = &entry.link {
+                std::os::unix::fs::symlink(link, &target)?;
+            } else {
+                fs::copy(&change.source, &target)?;
+            }
+            // The copy must hold what was staged.
+            change.entry()?;
+            // Opening a link would reach its target, whose metadata is not the archive's
+            // business.
+            if entry.link.is_none() {
+                engine::apply_metadata(&fs::File::open(&target)?, &entry)?;
+            }
         }
-        names.push(path.clone());
+        names.push(change.path.clone());
         // Finder metadata goes where Finder puts it. Only macOS has it, and a link's would
         // belong to its target.
-        let attributes = match change {
-            Change::Put { source, .. } if entry.link.is_none() => finder::attributes(source),
-            _ => Vec::new(),
+        let attributes = if entry.link.is_none() {
+            finder::attributes(&change.source)
+        } else {
+            Vec::new()
         };
         if !attributes.is_empty() {
-            let companion = listing::companion(path, listing::Style::Mirrored);
+            let companion = listing::companion(&change.path, listing::Style::Mirrored);
             let output = inputs.join(&companion);
             // An input with that name, as from a copied archive, wins.
             if fs::symlink_metadata(&output).is_err() {
-                fs::create_dir_all(output.parent().expect("companion folder"))?;
+                fs::create_dir_all(folder(&output))?;
                 finder::pack(&attributes, &output)?;
                 names.push(companion);
             }
         }
     }
     for change in changes.into_iter().rev() {
-        let entry = validate_input(change)?;
+        let entry = change.entry()?;
         if entry.directory {
             engine::apply_metadata(&fs::File::open(inputs.join(&entry.path))?, &entry)?;
         }
@@ -963,11 +911,7 @@ fn preflight(
     if fs::symlink_metadata(destination).is_ok() {
         return Err(Error::new("exists", "Archive destination already exists"));
     }
-    Ok(destination
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
-        .canonicalize()?)
+    Ok(folder(destination).canonicalize()?)
 }
 
 pub fn create(
@@ -997,8 +941,8 @@ pub fn create(
         return Err(Error::new("request", "Select at least one archive input"));
     }
     if format.single_file() {
-        let alone = matches!(changes.as_slice(), [Change::Put { source, .. }]
-            if fs::symlink_metadata(source).is_ok_and(|meta| meta.is_file()));
+        let alone = matches!(changes.as_slice(), [only]
+            if fs::symlink_metadata(&only.source).is_ok_and(|meta| meta.is_file()));
         if !alone {
             return Err(Error::new(
                 "request",
@@ -1009,12 +953,11 @@ pub fn create(
     if let Some(size) = settings.volume_bytes {
         let total: u128 = changes
             .iter()
-            .map(|c| match c {
-                // A link is stored as itself, not as its target.
-                Change::Put { source, .. } => fs::symlink_metadata(source)
-                    .map(|m| u128::from(m.len()) + 8192)
-                    .unwrap_or(u128::MAX),
-                _ => 0,
+            // A link is stored as itself, not as its target.
+            .map(|change| {
+                fs::symlink_metadata(&change.source)
+                    .map(|meta| u128::from(meta.len()) + 8192)
+                    .unwrap_or(u128::MAX)
             })
             .sum();
         if total / u128::from(size.max(1)) > 9000 {
@@ -1029,16 +972,10 @@ pub fn create(
     if let Some(copies) = staged {
         // Save As already has private, verified copies, including Finder companions.
         inputs = copies.to_owned();
-        names = changes
-            .iter()
-            .map(|change| match change {
-                Change::Put { path, .. } => path.clone(),
-                _ => unreachable!("staging only puts"),
-            })
-            .collect();
+        names = changes.iter().map(|change| change.path.clone()).collect();
     } else {
         (_staging, inputs) = input_staging(temporary.path())?;
-        (_directories, names) = prepare_inputs(changes.iter(), &inputs)?;
+        (_directories, names) = prepare_inputs(&changes, &inputs)?;
     }
     // A single compressed file has no room for the Finder metadata of its one member.
     if format.single_file() {
@@ -1076,10 +1013,7 @@ pub fn create(
     };
     let index = engine::list(&first, password)?;
     engine::verify(&first, &index.source.revision, password)?;
-    let mut inputs = changes
-        .iter()
-        .map(validate_input)
-        .collect::<Result<Vec<_>>>()?;
+    let mut inputs = changes.iter().map(Put::entry).collect::<Result<Vec<_>>>()?;
     // A single compressed file lists its member under a name of its own, so the size
     // decides. gzip stores it in 32 bits. bzip2 and zstd listings give none, so their
     // decompressed bytes are counted. A compressed file that holds a tar lists the tar's
@@ -1137,14 +1071,7 @@ pub fn create(
         fs::File::open(&volume.path)?.sync_all()?;
     }
     for change in &changes {
-        if let Change::Put { source, stamp, .. } = change
-            && input_stamp(source)? != *stamp
-        {
-            return Err(Error::new(
-                "changed",
-                "Input changed before archive publication",
-            ));
-        }
+        change.entry()?;
     }
     if crate::cancelled() {
         return Err(Error::new("cancelled", "Archive creation cancelled"));
@@ -1174,9 +1101,7 @@ pub fn convert(
 ) -> Result<PathBuf> {
     let parent = preflight(destination, format, settings, new_password)?;
     let index = engine::list(archive, password)?;
-    if index.source.revision != revision {
-        return Err(Error::new("changed", "Archive changed; reopen it"));
-    }
+    index.source.expect(revision)?;
     // The copy would lack the members the listing hides.
     if index.hidden > 0 {
         return Err(Error::new(
@@ -1269,22 +1194,17 @@ pub fn convert(
     )
 }
 
-/// The stored Finder metadata entries in `index` that describe `path`, or with `below`
-/// also the members inside it. Folders that only paths imply are left out, since a backend
-/// can neither rename nor delete them by name.
-fn companions<'a>(index: &'a engine::Index, path: &str, below: bool) -> Vec<&'a Entry> {
+/// The stored Finder metadata entries in `index` that describe `path` or a member inside it.
+/// Folders that only paths imply are left out, since a backend can neither rename nor delete
+/// them by name.
+fn companions<'a>(index: &'a engine::Index, path: &str) -> Vec<&'a Entry> {
     index
         .metadata
         .iter()
         .filter(|entry| !entry.implicit_directory)
         .filter(|entry| {
-            listing::described(&entry.path, entry.directory).is_some_and(|(member, _)| {
-                if below {
-                    under(&member, path)
-                } else {
-                    member == path
-                }
-            })
+            listing::described(&entry.path, entry.directory)
+                .is_some_and(|(member, _)| under(&member, path))
         })
         .collect()
 }
@@ -1369,12 +1289,7 @@ pub fn apply(
     rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
         .map_err(|_| Error::new("busy", "Another archive edit is in progress"))?;
     let index = engine::list(archive, password)?;
-    if index.source.revision != revision {
-        return Err(Error::new(
-            "changed",
-            "Archive changed; discard or rebase the pending edits",
-        ));
-    }
+    index.source.expect(revision)?;
     // A compressed tar is edited as the tar it holds and compressed again at the end.
     let packed = index.source.format.compressed_tar();
     let format = if packed {
@@ -1414,21 +1329,11 @@ pub fn apply(
             Err(err) if err.kind == "password" => true,
             Err(err) => return Err(err),
         };
-    if format == Format::Rar {
-        for change in changes {
-            let paths: Vec<&str> = match change {
-                Change::Delete { path } => vec![path],
-                Change::Rename { from, to } => vec![from, to],
-                Change::Put { path, .. } => vec![path],
-            };
-            if paths.iter().any(|p| p.contains(['*', '?', '[', ']'])) {
-                return Err(Error::new(
-                    "unsupported",
-                    "RAR edits with wildcard-like names are unsupported",
-                ));
-            }
-        }
-    }
+    let names = changes.iter().flat_map(|change| match change {
+        Change::Delete { path } | Change::Put(Put { path, .. }) => vec![path.as_str()],
+        Change::Rename { from, to } => vec![from.as_str(), to.as_str()],
+    });
+    rar_literal(format, names)?;
     engine::verify(&index.source.archive, revision, password)?;
     let parent = index
         .source
@@ -1468,12 +1373,7 @@ pub fn apply(
     let settings = Options {
         level: 5,
         encrypt_headers: encrypted_headers,
-        zip_crypto: false,
-        volume_bytes: None,
-        method: None,
-        dictionary: None,
-        word_size: None,
-        solid: None,
+        ..Options::default()
     };
     let write_password = if encrypted { password } else { None };
     let mut finder_seen = !index.metadata.is_empty();
@@ -1486,22 +1386,26 @@ pub fn apply(
         std::mem::discriminant(a) == std::mem::discriminant(b)
             && !matches!(a, Change::Rename { .. })
     }) {
-        if matches!(batch[0], Change::Put { .. }) {
+        if let Change::Put(_) = batch[0] {
             let inputs: BTreeMap<_, _> = batch
                 .iter()
                 .map(|change| {
-                    let Change::Put { path, .. } = change else {
+                    let Change::Put(put) = change else {
                         unreachable!()
                     };
-                    (path, change)
+                    (put.path.as_str(), put)
                 })
                 .collect();
             if finder_seen || respelled {
                 let current = engine::list(&working, password)?;
                 // A replaced member's Finder metadata goes with its old data.
+                let styles = [listing::Style::Mirrored, listing::Style::Beside];
                 let stale: Vec<&str> = inputs
                     .keys()
-                    .flat_map(|path| companions(&current, path, false))
+                    // `__MACOSX/a` with its `__MACOSX/._a` would name the metadata of `a`.
+                    .filter(|path| !path.starts_with("__MACOSX/"))
+                    .flat_map(|path| styles.map(|style| listing::companion(path, style)))
+                    .filter_map(|path| listing::find(&current.metadata, &path))
                     .filter(|entry| !entry.directory)
                     .map(|entry| entry.original_path.as_str())
                     .collect();
@@ -1512,7 +1416,7 @@ pub fn apply(
                 // for the `./` alone.
                 let (folders, files): (Vec<&Entry>, Vec<&Entry>) = inputs
                     .keys()
-                    .filter_map(|path| engine::lookup(&current, path.as_str()))
+                    .filter_map(|path| listing::find(&current.entries, path))
                     .filter(|entry| entry.original_path != entry.path)
                     .partition(|entry| entry.directory);
                 let files: Vec<&str> = files
@@ -1528,7 +1432,9 @@ pub fn apply(
             finder_seen |= names.iter().any(|name| name.starts_with("__MACOSX/"));
             add_staged(&working, format, &staged, &names, &settings, write_password)?;
             for change in batch {
-                validate_input(change)?;
+                if let Change::Put(put) = change {
+                    put.entry()?;
+                }
             }
             continue;
         }
@@ -1541,7 +1447,7 @@ pub fn apply(
             write_password,
         )?;
         let original = |path: &String| {
-            engine::lookup(&current, path)
+            listing::find(&current.entries, path)
                 .map(|entry| entry.original_path.as_str())
                 .ok_or_else(|| Error::new("missing", "Edited archive member is missing"))
         };
@@ -1549,7 +1455,7 @@ pub fn apply(
             let mut pairs = vec![(original(from)?.to_owned(), to.clone())];
             // Finder metadata moves with its member. Entries inside a folder that moves,
             // such as `._name` files beside the members of a renamed folder, move with it.
-            let moving: Vec<&Entry> = companions(&current, from, true)
+            let moving: Vec<&Entry> = companions(&current, from)
                 .into_iter()
                 .filter(|entry| !under(&entry.path, from))
                 .collect();
@@ -1586,9 +1492,8 @@ pub fn apply(
             };
             names.push(original(path)?);
             // A member's Finder metadata, and that of the members inside it, goes with it.
-            let metadata = companions(&current, path, true);
             names.extend(
-                metadata
+                companions(&current, path)
                     .into_iter()
                     .map(|entry| entry.original_path.as_str()),
             );
@@ -1641,7 +1546,9 @@ pub fn apply(
     }
     let mode = fs::metadata(&index.source.archive)?.mode() & 0o777;
     fs::set_permissions(&working, fs::Permissions::from_mode(mode))?;
-    fs::File::open(&working)?.sync_all()?;
+    let saved = fs::File::open(&working)?;
+    finder::keep(&index.source.archive, &saved);
+    saved.sync_all()?;
     fs::rename(&working, &index.source.archive)?;
     engine::list(&index.source.archive, password)
 }
@@ -1656,18 +1563,7 @@ mod tests {
             path: path.into(),
             original_path: path.into(),
             directory: path == "a",
-            implicit_directory: false,
-            size: 0,
-            encrypted: false,
-            modified: None,
-            mode: None,
-            link: None,
-            finder: false,
-            position: 0,
-            unknown_size: false,
-            crc: None,
-            packed: None,
-            group: None,
+            ..Entry::default()
         };
         let index = engine::Index {
             source: crate::source::Source {
@@ -1730,10 +1626,7 @@ mod tests {
         let mut paths: Vec<_> = stage(&sources, "", true)
             .unwrap()
             .into_iter()
-            .map(|change| match change {
-                Change::Put { path, .. } => path,
-                _ => unreachable!("staging only puts"),
-            })
+            .map(|change| change.path)
             .collect();
         paths.sort();
         let kept = [

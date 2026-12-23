@@ -24,6 +24,7 @@ use std::{
 };
 
 use serde::Deserialize;
+use serde_json::json;
 
 use error::{Error, Result};
 
@@ -83,14 +84,14 @@ enum Request {
         password: Option<String>,
     },
     ReadInput {
-        change: write::Change,
+        change: write::Put,
         offset: u64,
         length: usize,
     },
     CopyInput {
         archive: PathBuf,
         revision: String,
-        change: write::Change,
+        change: write::Put,
         destination: PathBuf,
         #[serde(default)]
         overwrite: bool,
@@ -199,11 +200,13 @@ fn report(result: Result<()>) -> ExitCode {
     }
 }
 
-/// Writes `value` as JSON through a 64 KiB buffer: stdout flushes a line at a time, and an
-/// index has no newlines, so writing through it directly costs a system call per kilobyte.
-fn reply(value: &impl serde::Serialize, failure: &'static str) -> Result<()> {
+/// Writes `value` as a line of JSON through a 64 KiB buffer: stdout flushes a line at a time,
+/// and an index is one long line, so writing through it directly costs a system call per
+/// kilobyte.
+fn reply(value: &impl serde::Serialize) -> Result<()> {
     let mut stdout = std::io::BufWriter::with_capacity(64 * 1024, std::io::stdout().lock());
-    serde_json::to_writer(&mut stdout, value).map_err(|_| Error::new("io", failure))?;
+    serde_json::to_writer(&mut stdout, value).map_err(std::io::Error::from)?;
+    stdout.write_all(b"\n")?;
     stdout.flush()?;
     Ok(())
 }
@@ -216,13 +219,12 @@ fn reply(value: &impl serde::Serialize, failure: &'static str) -> Result<()> {
 /// decoder cannot run, so the members never cross into that thread one value at a time.
 fn reply_lines(index: &engine::Index) -> Result<()> {
     let mut out = std::io::BufWriter::with_capacity(64 * 1024, std::io::stdout().lock());
-    let head = serde_json::json!({
+    let head = json!({
         "source": &index.source,
         "hidden": index.hidden,
         "preview_limit": index.preview_limit,
     });
-    serde_json::to_writer(&mut out, &head)
-        .map_err(|_| Error::new("io", "Cannot write archive index"))?;
+    serde_json::to_writer(&mut out, &head).map_err(std::io::Error::from)?;
     out.write_all(b"\n")?;
     for entry in &index.entries {
         let flags = u8::from(entry.directory)
@@ -299,13 +301,7 @@ fn execute() -> Result<()> {
     let request: Request =
         serde_json::from_value(value).map_err(|_| Error::new("request", "Invalid JSON request"))?;
     match request {
-        Request::Writers => {
-            writeln!(
-                std::io::stdout().lock(),
-                "{}",
-                serde_json::json!({ "zip":true, "7z":true, "rar":write::rar_available() })
-            )?;
-        }
+        Request::Writers => reply(&json!({ "zip":true, "7z":true, "rar":write::rar_available() })),
         Request::ReadService {
             socket,
             member,
@@ -316,13 +312,14 @@ fn execute() -> Result<()> {
         } => {
             let bytes = reader::read(
                 &socket,
-                &serde_json::json!({"member":member,"revision":revision,"offset":offset,"length":length,"password":password}),
+                &json!({"member":member,"revision":revision,"offset":offset,"length":length,"password":password}),
             )?;
-            std::io::stdout().lock().write_all(&bytes)?;
+            Ok(std::io::stdout().lock().write_all(&bytes)?)
         }
         Request::Stage { sources, prefix } => {
-            let changes = write::stage(&sources, &prefix, true)?;
-            reply(&changes, "Cannot write staged inputs")?;
+            let inputs = write::stage(&sources, &prefix, true)?;
+            let changes: Vec<_> = inputs.into_iter().map(write::Change::Put).collect();
+            reply(&changes)
         }
         Request::Plan {
             archive,
@@ -331,24 +328,20 @@ fn execute() -> Result<()> {
             changes,
         } => {
             let index = engine::list(&archive, password.as_deref())?;
-            if index.source.revision != revision {
-                return Err(Error::new(
-                    "changed",
-                    "Archive changed; discard the pending edits",
-                ));
-            }
-            let entries = write::plan(&index, &changes)?;
-            reply(&entries, "Cannot write edit plan")?;
+            index.source.expect(&revision)?;
+            reply(&write::plan(&index, &changes)?)
         }
         Request::Apply {
             archive,
             revision,
             password,
             changes,
-        } => {
-            let index = write::apply(&archive, &revision, password.as_deref(), &changes)?;
-            reply(&index, "Cannot write saved index")?;
-        }
+        } => reply(&write::apply(
+            &archive,
+            &revision,
+            password.as_deref(),
+            &changes,
+        )?),
         Request::Create {
             sources,
             destination,
@@ -356,19 +349,9 @@ fn execute() -> Result<()> {
             options,
             password,
         } => {
-            let path = write::create(
-                &sources,
-                &destination,
-                format,
-                &options,
-                password.as_deref(),
-                None,
-            )?;
-            serde_json::to_writer(
-                std::io::stdout().lock(),
-                &serde_json::json!({ "path":path }),
-            )
-            .map_err(|_| Error::new("io", "Cannot write archive path"))?;
+            let password = password.as_deref();
+            let path = write::create(&sources, &destination, format, &options, password, None)?;
+            reply(&json!({ "path":path }))
         }
         Request::Convert {
             archive,
@@ -388,21 +371,15 @@ fn execute() -> Result<()> {
                 &options,
                 new_password.as_deref(),
             )?;
-            serde_json::to_writer(
-                std::io::stdout().lock(),
-                &serde_json::json!({ "path":path }),
-            )
-            .map_err(|_| Error::new("io", "Cannot write archive path"))?;
+            reply(&json!({ "path":path }))
         }
         Request::ReadInput {
             change,
             offset,
             length,
-        } => {
-            std::io::stdout()
-                .lock()
-                .write_all(&input::read(&change, offset, length)?)?;
-        }
+        } => Ok(std::io::stdout()
+            .lock()
+            .write_all(&input::read(&change, offset, length)?)?),
         Request::CopyInput {
             archive,
             revision,
@@ -419,23 +396,17 @@ fn execute() -> Result<()> {
                 overwrite,
                 preserve_metadata,
             )?;
-            writeln!(std::io::stdout().lock(), "{{\"done\":{size}}}")?;
+            reply(&json!({ "done":size }))
         }
         Request::Cache => {
             let path = cache::create()?;
-            if serde_json::to_writer(
-                std::io::stdout().lock(),
-                &serde_json::json!({ "path": path }),
-            )
-            .is_err()
-            {
+            reply(&json!({ "path":path })).inspect_err(|_| {
                 let _ = cache::clean(&path);
-                return Err(Error::new("io", "Cannot return cache directory"));
-            }
+            })
         }
         Request::CleanCache { directory } => {
             cache::clean(&directory)?;
-            writeln!(std::io::stdout().lock(), "{{\"cleaned\":true}}")?;
+            reply(&json!({ "cleaned":true }))
         }
         Request::Probe { path } => {
             let archive = match source::Source::open(&path) {
@@ -443,7 +414,7 @@ fn execute() -> Result<()> {
                 Err(err) if err.kind == "not_archive" => false,
                 Err(err) => return Err(err),
             };
-            writeln!(std::io::stdout().lock(), "{{\"archive\":{archive}}}")?;
+            reply(&json!({ "archive":archive }))
         }
         Request::List {
             archive,
@@ -452,9 +423,9 @@ fn execute() -> Result<()> {
         } => {
             let index = engine::list(&archive, password.as_deref())?;
             if lines {
-                reply_lines(&index)?;
+                reply_lines(&index)
             } else {
-                reply(&index, "Cannot write archive index")?;
+                reply(&index)
             }
         }
         Request::Info {
@@ -463,23 +434,20 @@ fn execute() -> Result<()> {
             password,
             member,
             cache,
-        } => {
-            let properties = engine::properties(
-                &archive,
-                &revision,
-                password.as_deref(),
-                &member,
-                cache.as_deref(),
-            )?;
-            reply(&properties, "Cannot write member properties")?;
-        }
+        } => reply(&engine::properties(
+            &archive,
+            &revision,
+            password.as_deref(),
+            &member,
+            cache.as_deref(),
+        )?),
         Request::Check {
             archive,
             revision,
             password,
         } => {
             engine::verify(&archive, &revision, password.as_deref())?;
-            writeln!(std::io::stdout().lock(), "{{\"verified\":true}}")?;
+            reply(&json!({ "verified":true }))
         }
         Request::Copy {
             archive,
@@ -518,7 +486,7 @@ fn execute() -> Result<()> {
                     "Archive member failed decoding or verification",
                 ));
             }
-            writeln!(std::io::stdout().lock(), "{{\"done\":{}}}", report.done)?;
+            reply(&json!({ "done":report.done }))
         }
         Request::CopyMany {
             archive,
@@ -533,7 +501,7 @@ fn execute() -> Result<()> {
             cache,
         } => {
             let index = engine::list_cached(&archive, password.as_deref(), cache.as_deref())?;
-            let report = engine::copy_many(
+            reply(&engine::copy_many(
                 &index,
                 &revision,
                 password.as_deref(),
@@ -546,14 +514,7 @@ fn execute() -> Result<()> {
                     finder: true,
                 },
                 root.as_deref(),
-            )?;
-            writeln!(
-                std::io::stdout().lock(),
-                "{}",
-                serde_json::to_string(&report)
-                    .map_err(|_| Error::new("io", "Cannot write copy report"))?
-            )?;
+            )?)
         }
     }
-    Ok(())
 }

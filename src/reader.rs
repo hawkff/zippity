@@ -1,7 +1,7 @@
 use crate::{
     cache, engine,
     error::{Error, Result},
-    listing::Entry,
+    listing::{self, Entry},
     process::{self, Process},
 };
 use rustix::event::{PollFd, PollFlags, Timespec};
@@ -15,7 +15,6 @@ use std::{
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
-    process::Stdio,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -82,28 +81,11 @@ impl Stream {
         stopped: Arc<AtomicBool>,
         root: PathBuf,
     ) -> Result<Self> {
-        let mut children: Vec<Process> = Vec::new();
-        for mut command in engine::commands(
-            &index.source,
-            engine::Operation::Extract(&[entry.original_path.as_str()]),
-        ) {
-            command.stdout(Stdio::piped()).stderr(Stdio::piped());
-            if let Some(previous) = children.last_mut() {
-                command.stdin(previous.0.stdout.take().expect("stdout"));
-            } else {
-                command.stdin(Stdio::piped());
-            }
-            let mut child = process::start(&mut command)?;
-            if children.is_empty() {
-                let mut input = child.0.stdin.take().expect("stdin");
-                if let Err(err) = input.write_all(process::password_input(password)?.as_bytes())
-                    && err.kind() != std::io::ErrorKind::BrokenPipe
-                {
-                    return Err(err.into());
-                }
-            }
-            children.push(child);
-        }
+        let operation = engine::Operation::Extract(&[entry.original_path.as_str()]);
+        let mut children = process::pipeline(
+            engine::commands(&index.source, operation),
+            &process::password_input(password)?,
+        )?;
         let mut stdout = children
             .last_mut()
             .expect("decoder")
@@ -164,18 +146,24 @@ impl Stream {
         })
     }
 
+    /// Fails once the read should end early.
+    fn proceed(&self) -> Result<()> {
+        if crate::cancelled()
+            || self.stopped.load(Ordering::Relaxed)
+            || !self.root.exists()
+            || self.started.elapsed() > Duration::from_secs(3600)
+        {
+            return Err(Error::new(
+                "cancelled",
+                "Native archive read cancelled or timed out",
+            ));
+        }
+        Ok(())
+    }
+
     fn next(&mut self) -> Result<bool> {
         loop {
-            if crate::cancelled()
-                || self.stopped.load(Ordering::Relaxed)
-                || !self.root.exists()
-                || self.started.elapsed() > Duration::from_secs(3600)
-            {
-                return Err(Error::new(
-                    "cancelled",
-                    "Native archive read cancelled or timed out",
-                ));
-            }
+            self.proceed()?;
             match self.receive.recv_timeout(Duration::from_millis(100)) {
                 Ok(Ok(bytes)) => {
                     self.pending.extend(bytes);
@@ -198,21 +186,15 @@ impl Stream {
             }
         }
         let mut success = true;
-        for child in &mut self.children {
-            loop {
-                if let Some(status) = child.0.try_wait()? {
-                    success &= status.success();
-                    break;
+        for i in 0..self.children.len() {
+            success &= loop {
+                if let Some(status) = self.children[i].0.try_wait()? {
+                    break status.success();
                 }
-                if crate::cancelled()
-                    || self.stopped.load(Ordering::Relaxed)
-                    || !self.root.exists()
-                    || self.started.elapsed() > Duration::from_secs(3600)
-                {
-                    return Err(Error::new("cancelled", "Archive read timed out"));
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
+                self.proceed()?;
+                // Its output has ended, so it exits within moments.
+                thread::sleep(Duration::from_millis(1));
+            };
         }
         let mut password_error = false;
         for reader in self.errors.drain(..) {
@@ -275,9 +257,7 @@ pub fn serve() -> Result<()> {
         crate::names::choose(label)?;
     }
     let index = engine::list(&start.archive, start.password.as_deref())?;
-    if index.source.revision != start.revision {
-        return Err(Error::new("changed", "Archive changed"));
-    }
+    index.source.expect(&start.revision)?;
     let root = cache::create()?;
     let socket = root.join("reader.sock");
     let result = (|| {
@@ -362,14 +342,9 @@ pub fn serve() -> Result<()> {
                 {
                     return Err(Error::new("limit", "Native read range exceeds its limit"));
                 }
-                if request.revision != index.source.revision {
-                    return Err(Error::new(
-                        "changed",
-                        "Reader belongs to another archive revision",
-                    ));
-                }
+                index.source.expect(&request.revision)?;
                 index.source.unchanged()?;
-                let entry = engine::lookup(&index, &request.member)
+                let entry = listing::find(&index.entries, &request.member)
                     .filter(|entry| !entry.directory)
                     .ok_or_else(|| Error::new("missing", "Archive member is missing"))?;
                 if index.source.format == crate::source::Format::Unar {
