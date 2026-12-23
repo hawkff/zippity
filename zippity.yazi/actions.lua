@@ -272,59 +272,40 @@ local function edited(api, target)
 	return true
 end
 
--- Puts renames in an order in which each finds its new name free. What leaves a folder goes
--- before the folder moves, and what enters one goes after the folder is in place. A circle,
--- such as two members that trade names, goes through a name that `taken` does not hold.
+-- Puts renames in an order that gives each member the name typed for it. `moves` come sorted.
+-- If one name is, holds, or lies in another, as when two members trade names, every member
+-- first takes a name of its own, those inside a folder before the folder. Then each takes its
+-- new name, folders first. `taken` holds the names in use.
 function A:rename_order(moves, taken)
-	local holders, arrivals, inside, changes = {}, {}, {}, {}
-	local function above(path) return path:match("^(.*)/[^/]*$") end
-	for _, move in ipairs(moves) do holders[move.from] = move end
-	-- The new name of a member often names the new name of its folder too. It is renamed inside
-	-- the old folder, which then takes it along. The moves come sorted, folders first.
-	for i = #moves, 1, -1 do
-		local move, folder = moves[i], above(moves[i].from)
-		while folder and not holders[folder] do folder = above(folder) end
-		local outer = holders[folder or ""]
-		if outer and move.to:sub(1, #outer.to + 1) == outer.to .. "/" then
-			move.to, move.outer = outer.from .. move.to:sub(#outer.to + 1), outer
-			if move.to == move.from then
-				holders[move.from] = nil
-				table.remove(moves, i)
-			end
-		end
-	end
+	local names, direct, changes = {}, true, {}
 	for _, move in ipairs(moves) do
-		arrivals[move.to], taken[move.to] = move, true
-		local folder = above(move.from)
-		while folder do
-			inside[folder] = inside[folder] or {}
-			table.insert(inside[folder], move)
-			folder = above(folder)
+		-- Two members with one new name are left for the helper to refuse.
+		direct = direct and not names[move.from] and not names[move.to]
+		names[move.from], names[move.to], taken[move.to] = true, true, true
+	end
+	for path in pairs(names) do
+		local folder = path:match("^(.*)/[^/]*$")
+		while folder and direct do
+			direct = not names[folder]
+			folder = folder:match("^(.*)/[^/]*$")
 		end
 	end
-	local function stage(from, to) changes[#changes + 1] = { kind = "rename", from = from, to = to } end
-	local function place(move)
-		if not move or move.placed ~= nil then return end
-		move.placed = false
-		for _, inner in ipairs(inside[move.from] or {}) do place(inner) end
-		local path = move.to
-		while path do
-			local holder = holders[path]
-			if holder and holder == move.outer then break end
-			place(holder)
-			if holder and holder ~= move and not holder.placed and not holder.aside then
-				local free = holder.from .. ".zippity-rename"
-				while taken[free] do free = free .. "-" end
-				stage(holder.from, free)
-				holder.from, holder.aside, taken[free] = free, true, true
-			end
-			path = above(path)
-			if path then place(arrivals[path]) end
-		end
-		stage(move.from, move.to)
-		move.placed = true
+	if direct then
+		for i, move in ipairs(moves) do changes[i] = { kind = "rename", from = move.from, to = move.to } end
+		return changes
 	end
-	for i = #moves, 1, -1 do place(moves[i]) end
+	local number, arrivals = 0, {}
+	for i = #moves, 1, -1 do
+		local free
+		repeat
+			number = number + 1
+			free = ".zippity-rename-" .. number
+		until not taken[free]
+		changes[#changes + 1] = { kind = "rename", from = moves[i].from, to = free }
+		arrivals[#arrivals + 1] = { kind = "rename", from = free, to = moves[i].to }
+	end
+	table.sort(arrivals, function(a, b) return a.to < b.to end)
+	for _, change in ipairs(arrivals) do changes[#changes + 1] = change end
 	return changes
 end
 

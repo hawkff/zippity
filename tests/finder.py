@@ -96,7 +96,7 @@ with tempfile.TemporaryDirectory() as temporary:
     call('apply', archive=str(orphans), revision=revision, changes=changes)
     assert shown(orphans) == {'b': True, 'c': True} and {'._b', '._c'} <= set(stored(orphans))
 
-    # Two members that trade names in one pass trade their metadata too.
+    # Two members that trade names trade their metadata too.
     traded = root / 'traded.zip'
     with zipfile.ZipFile(traded, 'w') as out:
         for name in ('a', 'b'):

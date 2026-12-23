@@ -469,7 +469,7 @@ def run():
             keys("C-a")
             time.sleep(0.5)
             keys("F11")
-            wait(lambda: "[UNSAVED 3]" in screen(), "Two renames through the editor were not staged")
+            wait(lambda: "[UNSAVED 4]" in screen(), "Two renames through the editor were not staged")
             keys("M-s")
             wait(lambda: "[UNSAVED" not in screen(), "The renames were not saved")
             with ZipFile(editable) as saved:
@@ -479,7 +479,7 @@ def run():
             keys("C-a")
             time.sleep(0.5)
             keys("F11")
-            wait(lambda: "[UNSAVED 3]" in screen(), "The names were not staged back")
+            wait(lambda: "[UNSAVED 4]" in screen(), "The names were not staged back")
             keys("M-s")
             wait(lambda: "[UNSAVED" not in screen(), "The names were not saved back")
 

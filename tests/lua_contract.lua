@@ -460,27 +460,19 @@ local opened = "/files/link-to-lapsed.zip"
 state, now = { loading = {}, names = { [opened] = "gbk" } }, 100
 assert(leased:File { url = { path = opened .. "/notes.txt", base = { path = opened }, spec = lapsed_url.spec } })
 assert(state.names[lapsed] == "gbk", "The choice follows the archive to its own path")
--- Renames are staged so that each finds its new name free, and a circle goes through a name
--- of its own.
+-- Renames that touch each other go through names of their own, which no member has.
 for _, case in ipairs {
-	{ { "1>2", "2>3", "3>4", "x>y" }, "x>y 3>4 2>3 1>2" },
-	{ { "2>1", "3>2", "4>3" }, "2>1 3>2 4>3" },
-	{ { "a>b", "b>a" }, "b>b.zippity-rename- a>b b.zippity-rename->a" },
-	{ { "a>b", "b>c", "c>a", "d>e" }, "d>e c>c.zippity-rename b>c a>b c.zippity-rename>a" },
-	-- A folder that moves makes way for what goes into its old name, leaves after what leaves
-	-- it, and arrives before what goes into its new name.
-	{ { "a>d/x", "d>e" }, "d>e a>d/x" },
-	{ { "d>e", "d/x>y", "z>d" }, "d/x>y d>e z>d" },
-	{ { "a>d", "b>d/y" }, "a>d b>d/y" },
-	-- A folder and members inside it, all with the folder's new name.
-	{ { "a>b", "a/x>b/x", "a/y>b/z" }, "a/y>a/z a>b" },
-	{ { "a>b", "a/c>b/d", "a/c/x>b/d/y" }, "a/c/x>a/c/y a/c>a/d a>b" },
-	{ { "a>c", "c>a", "e>a/z" }, "c>c.zippity-rename a>c c.zippity-rename>a e>a/z" },
+	{ { "a>b", "c>d/e" }, "a>b c>d/e" },
+	{ { "a>b", "b>a" }, "b>.1 a>.3 .1>a .3>b" },
+	{ { "a>b", "a/x>b/y" }, "a/x>.1 a>.3 .3>b .1>b/y" },
+	{ { "a>d", "b>d/y" }, "b>.1 a>.3 .3>d .1>d/y" },
+	{ { "a>x/y", "x>z" }, "x>.1 a>.3 .3>x/y .1>z" },
 } do
 	local moves, order = {}, {}
 	for i, text in ipairs(case[1]) do local from, to = text:match("(.+)>(.+)"); moves[i] = { from = from, to = to } end
-	for i, change in ipairs(actions:rename_order(moves, { ["b.zippity-rename"] = true })) do order[i] = change.from .. ">" .. change.to end
-	assert(table.concat(order, " ") == case[2], table.concat(order, " "))
+	for i, change in ipairs(actions:rename_order(moves, { [".zippity-rename-2"] = true })) do order[i] = change.from .. ">" .. change.to end
+	local got = table.concat(order, " "):gsub("zippity%-rename%-", "")
+	assert(got == case[2], got)
 end
 
 -- Each of the three passwords a user may type is tried, and then the archive stays locked.

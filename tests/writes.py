@@ -310,8 +310,7 @@ with tempfile.TemporaryDirectory() as temporary:
         saved = call('apply', archive=str(archive), revision=index['source']['revision'], changes=[{'kind':'delete','path':'-idq'}])
         assert {e['path'] for e in saved['entries']} == {'keep.txt'}
 
-    # Consecutive renames take one pass, even when they trade names, and their members' Finder
-    # metadata follows. A rename through a folder that nothing else holds leaves that folder.
+    # Consecutive renames take one pass, and one more when some build on others. A rename through a folder that nothing else holds leaves that folder.
     many = root / 'many-names'
     (many / 'inner').mkdir(parents=True)
     for name in ('1', '2', '3', 'inner/x', 'inner/y'):
@@ -325,7 +324,7 @@ with tempfile.TemporaryDirectory() as temporary:
         planned = call('plan', archive=str(archive), revision=index['source']['revision'], changes=changes)
         log.write_text('')
         saved = call('apply', archive=str(archive), revision=index['source']['revision'], changes=changes, env=env)
-        assert [json.loads(line)[1] for line in log.read_text().splitlines()].count('rn') == 1, (format, log.read_text())
+        assert [json.loads(line)[1] for line in log.read_text().splitlines()].count('rn') == 2, (format, log.read_text())
         assert {e['path'] for e in saved['entries']} == {e['path'] for e in planned} == {'2', '3', '4', 'inner', 'inner/x', 'inner/y'}
         for member, text in {'2': '1', '3': '2', '4': '3', 'inner/x': 'inner/y', 'inner/y': 'inner/x'}.items():
             assert content(str(archive), saved['source']['revision'], member) == text.encode(), (format, member)
