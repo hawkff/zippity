@@ -472,6 +472,9 @@ for _, case in ipairs {
 	{ { "a>d/x", "d>e" }, "d>e a>d/x" },
 	{ { "d>e", "d/x>y", "z>d" }, "d/x>y d>e z>d" },
 	{ { "a>d", "b>d/y" }, "a>d b>d/y" },
+	-- A folder and members inside it, all with the folder's new name.
+	{ { "a>b", "a/x>b/x", "a/y>b/z" }, "a/y>a/z a>b" },
+	{ { "a>b", "a/c>b/d", "a/c/x>b/d/y" }, "a/c/x>a/c/y a/c>a/d a>b" },
 	{ { "a>c", "c>a", "e>a/z" }, "c>c.zippity-rename a>c c.zippity-rename>a e>a/z" },
 } do
 	local moves, order = {}, {}

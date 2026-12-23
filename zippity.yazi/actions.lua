@@ -278,8 +278,23 @@ end
 function A:rename_order(moves, taken)
 	local holders, arrivals, inside, changes = {}, {}, {}, {}
 	local function above(path) return path:match("^(.*)/[^/]*$") end
+	for _, move in ipairs(moves) do holders[move.from] = move end
+	-- The new name of a member often names the new name of its folder too. It is renamed inside
+	-- the old folder, which then takes it along. The moves come sorted, folders first.
+	for i = #moves, 1, -1 do
+		local move, folder = moves[i], above(moves[i].from)
+		while folder and not holders[folder] do folder = above(folder) end
+		local outer = holders[folder or ""]
+		if outer and move.to:sub(1, #outer.to + 1) == outer.to .. "/" then
+			move.to, move.outer = outer.from .. move.to:sub(#outer.to + 1), outer
+			if move.to == move.from then
+				holders[move.from] = nil
+				table.remove(moves, i)
+			end
+		end
+	end
 	for _, move in ipairs(moves) do
-		holders[move.from], arrivals[move.to], taken[move.to] = move, move, true
+		arrivals[move.to], taken[move.to] = move, true
 		local folder = above(move.from)
 		while folder do
 			inside[folder] = inside[folder] or {}
@@ -295,6 +310,7 @@ function A:rename_order(moves, taken)
 		local path = move.to
 		while path do
 			local holder = holders[path]
+			if holder and holder == move.outer then break end
 			place(holder)
 			if holder and holder ~= move and not holder.placed and not holder.aside then
 				local free = holder.from .. ".zippity-rename"
