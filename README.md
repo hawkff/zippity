@@ -76,7 +76,7 @@ CRCs, and add no checksums of their own.
 ## Requirements
 
 - [Yazi](https://yazi-rs.github.io/docs/installation) 26.9.1, or the nightly build of
-  2026-12-14. Yazi's custom filesystem API is experimental, so other versions need testing
+  2026-12-20. Yazi's custom filesystem API is experimental, so other versions need testing
   first.
 - The official 7-Zip `7zz` on PATH. The test suite runs against 7-Zip 26.06 and Debian
   13's 7zip 25.01.
@@ -103,6 +103,15 @@ Install Yazi and 7-Zip with [Homebrew](https://brew.sh/):
 
 ```sh
 brew install yazi sevenzip
+```
+
+Homebrew builds `7zz` without the RAR decoder. It lists RAR archives, but compressed
+members fail as damaged. To preview and extract them, install the official build and keep
+`$HOME/.local/bin` ahead of Homebrew on PATH:
+
+```sh
+mkdir -p "$HOME/.local/bin"
+curl -fsSL https://github.com/ip7z/7zip/releases/download/26.06/7z2606-mac.tar.xz | tar -xJ -C "$HOME/.local/bin" 7zz
 ```
 
 Add the optional tools:
@@ -168,10 +177,10 @@ curl -fsSL https://github.com/ip7z/7zip/releases/download/26.06/7z2606-linux-x64
 ```
 
 Other architectures have their own [official 7-Zip downloads](https://www.7-zip.org/download.html).
-Some distribution builds leave out RAR support, so check that 7zz lists both Rar and Rar5:
+Some builds leave out the RAR decoder. This prints a line if yours has it:
 
 ```sh
-7zz i | grep -E -w 'Rar5?'
+7zz i | grep -E 'D .*Rar5'
 ```
 
 ### RAR writer
@@ -404,9 +413,10 @@ their members as one stream, so they show no packed size for a single member.
 Tar archives stream through the decompressor and tar reader, so they need no unpacked
 copy. To reach a member of a solid 7z or RAR archive or a compressed tar, Zippity may
 still have to decode the data before it. Paste lists each archive once and decodes all of
-its selected members in one pass. A selection of thousands of members can take a few
-passes. A whole archive takes one, unless it holds links, Finder metadata, or members the
-listing hides.
+its selected members in one pass. A whole archive or a whole folder takes one pass however
+many files it holds. If you select thousands of files but not their whole folder, or if the
+folder holds a link or the archive has hidden members, 7zz gets each file by name, which
+takes longer and can take a few passes.
 
 If Yazi reads a member directly, Zippity starts a private reader for that archive. The
 reader keeps its decoder open for sequential reads, uses bounded buffers, and restarts
@@ -445,7 +455,8 @@ files you added until the save finishes.
 A save works on a private copy of the archive. Zippity checks the new archive and its
 member list before it replaces the original. If the archive or a file you added changed
 after you staged it, the save fails and leaves the newer data in place. Only one Zippity
-save at a time can run on an archive.
+save at a time can run on an archive. On macOS, a save keeps the archive file's own Finder
+tags. You can extract a link you added only after the save.
 
 Saving an encrypted archive needs one password that opens it, and the save keeps the
 archive's encryption. Zippity reads archives whose members use different passwords, but
