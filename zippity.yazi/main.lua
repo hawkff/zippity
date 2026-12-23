@@ -200,19 +200,62 @@ local lookup = ya.sync(function(state, archive, member, children)
 	end
 end)
 
--- Reads patterns such as "*.jpg docs/**" into Lua patterns. `*` and `?` stop at a slash, `**`
--- does not. A pattern without a slash is for file names, one with a slash for whole paths. A
--- leading `**/` also stands for no folder at all.
+-- Reads patterns such as "*.jpg docs/**". A pattern without a slash is for file names, one
+-- with a slash for whole paths, folder by folder. `**` as a folder stands for any number of
+-- them, and any other folder or name becomes the Lua patterns of the pieces between its stars.
 local function globs(text)
 	local result = {}
-	local function add(word)
-		local pattern = word:gsub("[%^%$%(%)%%%.%[%]%+%-]", "%%%0")
-			:gsub("%*+", function(stars) return #stars > 1 and ".*" or "[^/]*" end):gsub("%?", "[^/\128-\191][\128-\191]*")
-		result[#result + 1] = { pattern = "^" .. pattern .. "$", path = word:find("/", 1, true) ~= nil }
-		if word:sub(1, 3) == "**/" and #word > 3 then add(word:sub(4)) end
+	for word in text:lower():gmatch("%S+") do
+		local parts = {}
+		for part in (word .. "/"):gmatch("([^/]*)/") do
+			local pieces = {}
+			for piece in (part .. "*"):gmatch("([^*]*)%*") do
+				pieces[#pieces + 1] = piece:gsub("[%^%$%(%)%%%.%[%]%+%-]", "%%%0"):gsub("%?", "[^\128-\191][\128-\191]*")
+			end
+			parts[#parts + 1] = part == "**" and part or pieces
+		end
+		result[#result + 1] = parts
 	end
-	for word in text:lower():gmatch("%S+") do add(word) end
 	return result
+end
+
+-- Whether `name` holds the pieces in order, the first at its start and the last at its end.
+-- Taking each at its first place is enough, so no pattern makes this try combinations.
+local function fits(name, pieces)
+	if #pieces == 1 then return name:find("^" .. pieces[1] .. "$") ~= nil end
+	local at = 1
+	for i, piece in ipairs(pieces) do
+		local _, last = name:find((i == 1 and "^" or "") .. piece .. (i == #pieces and "$" or ""), at)
+		if not last then return false end
+		at = last + 1
+	end
+	return true
+end
+
+-- Whether the names of `path` fit the parts of a pattern. After a mismatch only the last `**`
+-- takes one name more.
+local function matches(path, parts)
+	local names = {}
+	if #parts == 1 and parts[1] ~= "**" then
+		names[1] = path:match("[^/]+$")
+	else
+		for name in path:gmatch("[^/]+") do names[#names + 1] = name end
+	end
+	local name, part, star, from = 1, 1, nil, nil
+	while name <= #names do
+		if parts[part] == "**" then
+			part, star, from = part + 1, part + 1, name
+		elseif parts[part] and fits(names[name], parts[part]) then
+			name, part = name + 1, part + 1
+		elseif star then
+			from = from + 1
+			name, part = from, star
+		else
+			return false
+		end
+	end
+	while parts[part] == "**" do part = part + 1 end
+	return part > #parts
 end
 
 -- The members inside `member`, by folder, for planning a copy in one round trip. With
@@ -220,12 +263,11 @@ end
 local subtree = ya.sync(function(state, archive, member, patterns)
 	local record = (state.archives or {})[archive]
 	local result = {}
-	local function matches(path)
+	local function wanted(path)
 		if not patterns then return true end
 		path = path:lower()
-		local name = path:match("[^/]+$")
-		for _, glob in ipairs(patterns) do
-			if (glob.path and path or name):find(glob.pattern) then return true end
+		for _, parts in ipairs(patterns) do
+			if matches(path, parts) then return true end
 		end
 		return false
 	end
@@ -234,7 +276,7 @@ local subtree = ya.sync(function(state, archive, member, patterns)
 		for _, path in ipairs(record.children[folder] or {}) do
 			local entry = record.entries[path]
 			local kept
-			if entry.directory then kept = visit(path) or not patterns else kept = matches(path) end
+			if entry.directory then kept = visit(path) or not patterns else kept = wanted(path) end
 			if kept then list[#list + 1] = entry end
 		end
 		result[folder] = list

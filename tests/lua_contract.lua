@@ -373,7 +373,8 @@ Url = function(path)
 	return inner and node(inner) or member_url(path)
 end
 cancelling.unpack = function(_, targets) extracted = targets end
-for pattern, tops in pairs { ["*.jpg"] = "a.JPG docs", ["docs/*"] = "docs", ["?.txt"] = "b.txt none", ["**/d.* b.t?t"] = "b.txt docs", ["**/*.jpg"] = "a.JPG docs", ["[a]*"] = "" } do
+for pattern, tops in pairs { ["*.jpg"] = "a.JPG docs", ["docs/*"] = "docs", ["?.txt"] = "b.txt none", ["**/d.* b.t?t"] = "b.txt docs", ["**/*.jpg"] = "a.JPG docs", ["[a]*"] = "", ["docs/**/d.md"] = "docs", ["**"] = "a.JPG b.txt docs none",
+	["*.t*t"] = "b.txt none", ["*/*"] = "docs none", ["b*b.txt"] = "" } do
 	answers, extracted = { pattern, "/out" }, {}
 	local source = Url(shapes)
 	source.name, source.parent = "shapes.zip", Url("/files")
@@ -383,6 +384,12 @@ for pattern, tops in pairs { ["*.jpg"] = "a.JPG docs", ["docs/*"] = "docs", ["?.
 	assert(table.concat(names, " ") == tops, pattern .. ": " .. table.concat(names, " "))
 end
 Url = member_url
+-- However many stars a pattern has, a name that does not fit is refused at once.
+local slow, started = string.rep("a", 200), os.clock()
+state.archives[shapes].children, state.archives[shapes].entries[slow] = { [""] = { slow } }, { path = slow, size = 1 }
+answers = { string.rep("*a", 30) .. "*b", "/out" }
+cancelling:extract_matching({ setmetatable({ name = "shapes.zip", parent = Url("/files") }, { __index = Url(shapes) }) }, Url("/files"))
+assert(os.clock() - started < 1 and notifications[#notifications].content == "No member matches")
 
 -- setup() takes a preview limit and a listing time. After it, a changed setting goes to
 -- Yazi's saved state, which hands the settings back on the next start.
@@ -458,16 +465,18 @@ assert(state.names[lapsed] == "gbk", "The choice follows the archive to its own 
 for _, case in ipairs {
 	{ { "1>2", "2>3", "3>4", "x>y" }, "x>y 3>4 2>3 1>2" },
 	{ { "2>1", "3>2", "4>3" }, "2>1 3>2 4>3" },
-	{ { "a>b", "b>a" }, "b>b.zippity-rename a>b b.zippity-rename>a" },
+	{ { "a>b", "b>a" }, "b>b.zippity-rename- a>b b.zippity-rename->a" },
 	{ { "a>b", "b>c", "c>a", "d>e" }, "d>e c>c.zippity-rename b>c a>b c.zippity-rename>a" },
-	-- A folder that moves makes way for what goes into its old name, and after what leaves it.
+	-- A folder that moves makes way for what goes into its old name, leaves after what leaves
+	-- it, and arrives before what goes into its new name.
 	{ { "a>d/x", "d>e" }, "d>e a>d/x" },
-	{ { "d>e", "d/x>y" }, "d/x>y d>e" },
-	{ { "a>b", "b>a", "c>a/z" }, "a>a.zippity-rename b>a a.zippity-rename>b c>a/z" },
+	{ { "d>e", "d/x>y", "z>d" }, "d/x>y d>e z>d" },
+	{ { "a>d", "b>d/y" }, "a>d b>d/y" },
+	{ { "a>c", "c>a", "e>a/z" }, "c>c.zippity-rename a>c c.zippity-rename>a e>a/z" },
 } do
 	local moves, order = {}, {}
 	for i, text in ipairs(case[1]) do local from, to = text:match("(.+)>(.+)"); moves[i] = { from = from, to = to } end
-	for i, change in ipairs(actions:rename_order(moves)) do order[i] = change.from .. ">" .. change.to end
+	for i, change in ipairs(actions:rename_order(moves, { ["b.zippity-rename"] = true })) do order[i] = change.from .. ">" .. change.to end
 	assert(table.concat(order, " ") == case[2], table.concat(order, " "))
 end
 

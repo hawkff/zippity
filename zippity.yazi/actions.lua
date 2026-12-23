@@ -272,34 +272,43 @@ local function edited(api, target)
 	return true
 end
 
--- Puts renames in an order in which each finds its new name, and the folders above it, free
--- of a member that is still to move. A circle, such as two members that trade names, goes
--- through a name of its own. `moves` come sorted, and go from the end, so that a member leaves
--- a folder before the folder moves.
-function A:rename_order(moves)
-	local holders, changes = {}, {}
-	for _, move in ipairs(moves) do holders[move.from] = move end
-	local function holder(path)
+-- Puts renames in an order in which each finds its new name free. What leaves a folder goes
+-- before the folder moves, and what enters one goes after the folder is in place. A circle,
+-- such as two members that trade names, goes through a name that `taken` does not hold.
+function A:rename_order(moves, taken)
+	local holders, arrivals, inside, changes = {}, {}, {}, {}
+	local function above(path) return path:match("^(.*)/[^/]*$") end
+	for _, move in ipairs(moves) do
+		holders[move.from], arrivals[move.to], taken[move.to] = move, move, true
+		local folder = above(move.from)
+		while folder do
+			inside[folder] = inside[folder] or {}
+			table.insert(inside[folder], move)
+			folder = above(folder)
+		end
+	end
+	local function stage(from, to) changes[#changes + 1] = { kind = "rename", from = from, to = to } end
+	local function place(move)
+		if not move or move.placed ~= nil then return end
+		move.placed = false
+		for _, inner in ipairs(inside[move.from] or {}) do place(inner) end
+		local path = move.to
 		while path do
-			if holders[path] then return holders[path] end
-			path = path:match("^(.*)/[^/]*$")
+			local holder = holders[path]
+			place(holder)
+			if holder and holder ~= move and not holder.placed and not holder.aside then
+				local free = holder.from .. ".zippity-rename"
+				while taken[free] do free = free .. "-" end
+				stage(holder.from, free)
+				holder.from, holder.aside, taken[free] = free, true, true
+			end
+			path = above(path)
+			if path then place(arrivals[path]) end
 		end
+		stage(move.from, move.to)
+		move.placed = true
 	end
-	for i = #moves, 1, -1 do
-		local chain, move = {}, moves[i]
-		while move and not move.chain do
-			move.chain, chain[#chain + 1] = chain, move
-			move = holder(move.to)
-		end
-		if move and move.chain == chain and #chain > 0 then
-			local free = move.from .. ".zippity-rename"
-			changes[1 + #changes] = { kind = "rename", from = move.from, to = free }
-			move.from = free
-		end
-		for at = #chain, 1, -1 do
-			changes[1 + #changes] = { kind = "rename", from = chain[at].from, to = chain[at].to }
-		end
-	end
+	for i = #moves, 1, -1 do place(moves[i]) end
 	return changes
 end
 
@@ -326,7 +335,10 @@ function A:rename_many(api, archive, paths)
 	for i, path in ipairs(paths) do
 		if lines[i] ~= path then moves[#moves + 1] = { from = path, to = lines[i] } end
 	end
-	if #moves > 0 then return self:stage_selected(api, archive, self:rename_order(moves)) end
+	if #moves == 0 then return end
+	local taken = {}
+	for _, entry in ipairs(state_get("drafts", archive).entries) do taken[entry.path] = true end
+	return self:stage_selected(api, archive, self:rename_order(moves, taken))
 end
 
 -- Opens the hovered member in $VISUAL or $EDITOR and stages what the editor saved as the
