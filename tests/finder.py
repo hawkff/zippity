@@ -96,6 +96,16 @@ with tempfile.TemporaryDirectory() as temporary:
     call('apply', archive=str(orphans), revision=revision, changes=changes)
     assert shown(orphans) == {'b': True, 'c': True} and {'._b', '._c'} <= set(stored(orphans))
 
+    # An added `__MACOSX/a` is no member called `a`, whose metadata stays.
+    kept = root / 'kept.zip'
+    with zipfile.ZipFile(kept, 'w') as out:
+        out.writestr('a/1.txt', '1\n')
+        out.writestr('__MACOSX/._a', 'metadata of a')
+    (root / '__MACOSX' / 'a').mkdir(parents=True)
+    revision = call('list', archive=str(kept))['source']['revision']
+    call('apply', archive=str(kept), revision=revision, changes=call('stage', sources=[str(root / '__MACOSX')]))
+    assert '__MACOSX/._a' in stored(kept), stored(kept)
+
     # Save As copies the metadata as it is stored.
     result = call('convert', archive=str(finder), revision=index['source']['revision'],
         destination=str(root / 'finder.7z'), format='7z', options={'level': 5})

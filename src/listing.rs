@@ -533,7 +533,7 @@ fn timestamp(text: &str) -> Option<f64> {
     let minute: i64 = time.next()?.parse().ok()?;
     let second: f64 = time.next()?.parse().ok()?;
     let offset: i64 = parts.next().map_or(Ok(0), str::parse).ok()?;
-    if !(1970..=9999).contains(&year)
+    if !(1969..=9999).contains(&year)
         || !(1..=12).contains(&month)
         || !(1..=31).contains(&day)
         || !(0..24).contains(&hour)
@@ -717,6 +717,7 @@ mod tests {
             ("2026-10-25 01:52:19 +0000", Some(1_792_893_139.0)),
             ("2026-10-25 07:22:19 +0530", Some(1_792_893_139.0)),
             ("2026-10-24 22:22:19 -0330", Some(1_792_893_139.0)),
+            ("1969-12-31 23:30:00 -0100", Some(1800.0)),
             ("1970-01-01 00:00:00 +0100", None),
             ("1601-01-01 00:00:00", None),
             ("2026-13-01 00:00:00", None),

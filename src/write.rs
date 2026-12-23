@@ -1402,6 +1402,8 @@ pub fn apply(
                 let styles = [listing::Style::Mirrored, listing::Style::Beside];
                 let stale: Vec<&str> = inputs
                     .keys()
+                    // `__MACOSX/a` with its `__MACOSX/._a` would name the metadata of `a`.
+                    .filter(|path| !path.starts_with("__MACOSX/"))
                     .flat_map(|path| styles.map(|style| listing::companion(path, style)))
                     .filter_map(|path| listing::find(&current.metadata, &path))
                     .filter(|entry| !entry.directory)

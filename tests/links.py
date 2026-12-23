@@ -18,7 +18,8 @@ with tempfile.TemporaryDirectory() as temporary:
             ('abs', '/etc/passwd'), ('via', 'rel/x'), ('zchain', 'rel')):
         os.symlink(target, tree / 'dir' / name)
     archives = {'tar': root / 'links.tar', '7z': root / 'links.7z', 'zip': root / 'links.zip'}
-    subprocess.run(['tar', 'cf', str(archives['tar']), 'dir'], cwd=tree, check=True)
+    # macOS tar would store the files' attributes as `._name` members.
+    subprocess.run(['tar', 'cf', str(archives['tar']), 'dir'], cwd=tree, check=True, env={**os.environ, 'COPYFILE_DISABLE': '1'})
     for format in ('7z', 'zip'):
         subprocess.run(['7zz', 'a', f'-t{format}', '-snl', '-bso0', '-bsp0', str(archives[format]), 'dir'], cwd=tree, check=True)
     for format, archive in archives.items():
