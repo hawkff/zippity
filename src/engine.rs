@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     io::{Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -402,11 +402,154 @@ pub fn properties(
     })
 }
 
+/// The members whose data holds `text`, each with the line of its first match, and how many
+/// bytes were searched. Without an uppercase letter in it, `text` matches ASCII letters of
+/// either case. Everything is decoded once, in archive order, and nothing is written to disk.
+pub fn search(
+    archive: &Path,
+    revision: &str,
+    password: Option<&str>,
+    text: &str,
+    cache: Option<&Path>,
+) -> Result<Matches> {
+    if text.is_empty() || text.len() > 1024 {
+        return Err(Error::new("request", "Search for 1 to 1024 bytes of text"));
+    }
+    let index = list_cached(archive, password, cache)?;
+    index.source.expect(revision)?;
+    if index.source.format == Format::Unar {
+        return Err(unstreamed());
+    }
+    let mut files: Vec<&Entry> = index
+        .entries
+        .iter()
+        .filter(|entry| !entry.directory && entry.link.is_none())
+        .collect();
+    files.sort_by_key(|entry| entry.position);
+    let mut matches = Matches::default();
+    for (names, chosen) in selections(&index.selectable(), &files) {
+        let members: Vec<&Entry> = chosen.into_iter().map(|i| files[i]).collect();
+        let unknown = members.iter().any(|entry| entry.unknown_size);
+        let size: u64 = members.iter().map(|entry| entry.size).sum();
+        let mut scan = Scan::new(members, text);
+        let limit = if unknown { u64::MAX } else { size };
+        let done = run(&index.source, &names, password, &mut scan, limit, true)?;
+        if done != size && !unknown {
+            return Err(Error::new(
+                "damaged",
+                "Extracted size does not match the archive listing",
+            ));
+        }
+        matches.done += done;
+        matches.matches.append(&mut scan.found);
+    }
+    index.source.unchanged()?;
+    matches.matches.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(matches)
+}
+
+#[derive(Default, Serialize)]
+pub struct Matches {
+    pub done: u64,
+    pub matches: Vec<Match>,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Match {
+    pub path: String,
+    pub line: usize,
+}
+
+/// Searches one 7zz output stream, which holds `members` one after another.
+struct Scan<'a> {
+    members: std::vec::IntoIter<&'a Entry>,
+    current: Option<&'a Entry>,
+    /// Bytes of the current member still to come.
+    left: u64,
+    finder: memchr::memmem::Finder<'static>,
+    fold: bool,
+    /// What the last write left that a match could start in, then the new bytes.
+    window: Vec<u8>,
+    /// The line the window starts in, or none once the current member has matched.
+    line: Option<usize>,
+    found: Vec<Match>,
+}
+
+impl<'a> Scan<'a> {
+    fn new(members: Vec<&'a Entry>, text: &str) -> Self {
+        Self {
+            members: members.into_iter(),
+            current: None,
+            left: 0,
+            finder: memchr::memmem::Finder::new(text).into_owned(),
+            fold: !text.contains(char::is_uppercase),
+            window: Vec::new(),
+            line: None,
+            found: Vec::new(),
+        }
+    }
+
+    fn look(&mut self, data: &[u8]) {
+        let (Some(entry), Some(line)) = (self.current, self.line) else {
+            return;
+        };
+        let kept = self.window.len();
+        self.window.extend_from_slice(data);
+        if self.fold {
+            self.window[kept..].make_ascii_lowercase();
+        }
+        let lines = |bytes| memchr::memchr_iter(b'\n', bytes).count();
+        if let Some(at) = self.finder.find(&self.window) {
+            self.found.push(Match {
+                path: entry.path.clone(),
+                line: line + lines(&self.window[..at]),
+            });
+            self.line = None;
+            return;
+        }
+        let passed = (self.window.len() + 1).saturating_sub(self.finder.needle().len());
+        self.line = Some(line + lines(&self.window[..passed]));
+        self.window.drain(..passed);
+    }
+}
+
+impl Write for Scan<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let mut rest = data;
+        while !rest.is_empty() {
+            if self.left == 0 {
+                let entry = self.members.next().ok_or_else(|| {
+                    std::io::Error::other("7zz wrote more data than the listing declares")
+                })?;
+                self.left = if entry.unknown_size {
+                    u64::MAX
+                } else {
+                    entry.size
+                };
+                (self.current, self.line) = (Some(entry), Some(1));
+                self.window.clear();
+                continue;
+            }
+            let take = rest
+                .len()
+                .min(usize::try_from(self.left).unwrap_or(usize::MAX));
+            self.look(&rest[..take]);
+            self.left -= take as u64;
+            rest = &rest[take..];
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Reads by offset need a decoder that writes a stream; unar only writes files.
 pub(crate) fn unstreamed() -> Error {
     Error::new(
         "unsupported",
-        "This archive's decoder cannot read by offset; copy the member instead",
+        "This archive's decoder only writes files, so extract the members first",
     )
 }
 
@@ -561,6 +704,9 @@ pub struct Report {
     pub done: u64,
     pub damaged: Vec<String>,
     pub lost: Vec<String>,
+    /// Members compressed in a way this 7zz cannot decode.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub undecodable: Vec<String>,
     pub partial: Vec<PathBuf>,
     /// Links left out because their targets would leave the destination root.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -573,6 +719,7 @@ enum State {
     Copied,
     Damaged,
     Lost,
+    Undecodable,
 }
 
 /// Copies archive members to local files with one listing and as few 7zz passes as the
@@ -780,6 +927,7 @@ pub fn copy_many(
                     sidecars.push(copy);
                 }
             }
+            State::Undecodable => report.undecodable.push(copy.entry.path.clone()),
             State::Open | State::Lost => report.lost.push(copy.entry.path.clone()),
         }
     }
@@ -998,12 +1146,22 @@ fn attempt(
             }
         }
         Err(err) if err.kind == "damaged" => {
+            let undecodable: HashSet<&str> = err.undecodable.iter().map(String::as_str).collect();
+            let mut shifted = false;
             for &i in members {
-                if pending[i].verified()? {
+                if undecodable.contains(pending[i].entry.original_path.as_str()) {
+                    states[i] = State::Undecodable;
+                    shifted = true;
+                } else if pending[i].verified()? {
                     states[i] = State::Copied;
                 } else {
                     open.push(i);
                 }
+            }
+            // 7zz writes nothing for a member it cannot decode, so the bytes of the members
+            // after it went into the wrong files. They need a pass without it.
+            if shifted && !open.is_empty() {
+                return pass(source, pending, &open, password, states);
             }
         }
         Err(err) => return Err(err),
@@ -1521,8 +1679,47 @@ fn open_folder(source: &Source, destination: &Path) -> Result<fs::File> {
 
 #[cfg(test)]
 mod tests {
-    use super::{claim, crc32, release, selections, without_password_prompt, xad_listing};
+    use super::{
+        Match, Scan, claim, crc32, release, selections, without_password_prompt, xad_listing,
+    };
     use crate::listing::Entry;
+    use std::io::Write;
+
+    #[test]
+    fn a_search_finds_text_across_writes_but_not_across_members() {
+        let texts = ["one\ntwo NEEdle\nneedle", "", "nee", "dle\nx", "\n\nNeedle"];
+        let entries: Vec<Entry> = ["a", "b", "c", "d", "e"]
+            .into_iter()
+            .zip(texts)
+            .map(|(path, text)| Entry {
+                path: path.into(),
+                size: text.len() as u64,
+                ..Entry::default()
+            })
+            .collect();
+        let stream = texts.concat();
+        let found = |text: &str, step: usize| {
+            let mut scan = Scan::new(entries.iter().collect(), text);
+            for part in stream.as_bytes().chunks(step) {
+                scan.write_all(part).unwrap();
+            }
+            assert!(
+                scan.write_all(b"x").is_err(),
+                "more than the listing declares"
+            );
+            scan.found
+        };
+        let at = |path: &str, line| Match {
+            path: path.into(),
+            line,
+        };
+        for step in [1, 2, 3, 7, 100] {
+            assert_eq!(found("needle", step), [at("a", 2), at("e", 3)], "{step}");
+            assert_eq!(found("Needle", step), [at("e", 3)], "{step}");
+            assert_eq!(found("e", step).len(), 5 - 1, "{step}");
+            assert_eq!(found("two needle\nn", step), [at("a", 2)], "{step}");
+        }
+    }
 
     #[test]
     fn a_folder_stands_for_its_files_only_when_all_are_selected() {

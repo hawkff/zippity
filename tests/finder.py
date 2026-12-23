@@ -96,6 +96,19 @@ with tempfile.TemporaryDirectory() as temporary:
     call('apply', archive=str(orphans), revision=revision, changes=changes)
     assert shown(orphans) == {'b': True, 'c': True} and {'._b', '._c'} <= set(stored(orphans))
 
+    # Two members that trade names in one pass trade their metadata too.
+    traded = root / 'traded.zip'
+    with zipfile.ZipFile(traded, 'w') as out:
+        for name in ('a', 'b'):
+            out.writestr('dir/' + name, name)
+            out.writestr('__MACOSX/dir/._' + name, 'metadata of ' + name)
+    revision = call('list', archive=str(traded))['source']['revision']
+    call('apply', archive=str(traded), revision=revision, changes=[{'kind': 'rename', 'from': f'dir/{old}', 'to': f'dir/{new}'}
+        for old, new in (('a', 't'), ('b', 'a'), ('t', 'b'))])
+    with zipfile.ZipFile(traded) as archive:
+        assert archive.read('dir/a') == b'b' and archive.read('__MACOSX/dir/._a') == b'metadata of b', archive.namelist()
+        assert archive.read('dir/b') == b'a' and archive.read('__MACOSX/dir/._b') == b'metadata of a', archive.namelist()
+
     # An added `__MACOSX/a` is no member called `a`, whose metadata stays.
     kept = root / 'kept.zip'
     with zipfile.ZipFile(kept, 'w') as out:

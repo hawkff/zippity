@@ -200,20 +200,44 @@ local lookup = ya.sync(function(state, archive, member, children)
 	end
 end)
 
--- The members inside `member`, by folder, for planning a copy in one round trip.
-local subtree = ya.sync(function(state, archive, member)
+-- Reads patterns such as "*.jpg docs/**" into Lua patterns. `*` and `?` stop at a slash, `**`
+-- does not. A pattern without a slash is for file names, one with a slash for whole paths.
+local function globs(text)
+	local result = {}
+	for word in text:lower():gmatch("%S+") do
+		local pattern = word:gsub("[%^%$%(%)%%%.%[%]%+%-]", "%%%0")
+			:gsub("%*+", function(stars) return #stars > 1 and ".*" or "[^/]*" end):gsub("%?", "[^/\128-\191][\128-\191]*")
+		result[#result + 1] = { pattern = "^" .. pattern .. "$", path = word:find("/", 1, true) ~= nil }
+	end
+	return result
+end
+
+-- The members inside `member`, by folder, for planning a copy in one round trip. With
+-- `patterns` only the files that match one, and the folders that hold such a file.
+local subtree = ya.sync(function(state, archive, member, patterns)
 	local record = (state.archives or {})[archive]
-	local result, pending = {}, { member }
-	while record and #pending > 0 do
-		local folder = table.remove(pending)
+	local result = {}
+	local function matches(path)
+		if not patterns then return true end
+		path = path:lower()
+		local name = path:match("[^/]+$")
+		for _, glob in ipairs(patterns) do
+			if (glob.path and path or name):find(glob.pattern) then return true end
+		end
+		return false
+	end
+	local function visit(folder)
 		local list = {}
 		for _, path in ipairs(record.children[folder] or {}) do
 			local entry = record.entries[path]
-			list[#list + 1] = entry
-			if entry.directory then pending[#pending + 1] = path end
+			local kept
+			if entry.directory then kept = visit(path) or not patterns else kept = matches(path) end
+			if kept then list[#list + 1] = entry end
 		end
 		result[folder] = list
+		return #list > 0
 	end
+	if record then visit(member) end
 	return result
 end)
 
@@ -347,6 +371,7 @@ local progress = ya.sync(function(state, id, label, share)
 		id = state.operations
 	end
 	state.running[id] = label and (" [" .. label .. (share and " " .. share .. "%" or "") .. "] ")
+	if not label and state.helpers then state.helpers[id] = nil end
 	if not state.progress_shown then
 		state.progress_shown = true
 		Header:children_add(function()
@@ -360,6 +385,34 @@ local progress = ya.sync(function(state, id, label, share)
 	ui.render()
 	return id
 end)
+
+-- Notes the process that works for the operation `id`, for `halt` to find, and tells whether
+-- the operation was cancelled before it started.
+local track = ya.sync(function(state, id, pid)
+	state.helpers = state.helpers or {}
+	local helper = state.helpers[id] or {}
+	state.helpers[id], helper.pid = helper, pid
+	return helper.halted
+end)
+
+local operations = ya.sync(function(state)
+	local result = {}
+	for id, label in pairs(state.running or {}) do result[#result + 1] = { id = id, label = label } end
+	table.sort(result, function(a, b) return a.id < b.id end)
+	return result
+end)
+
+local halt = ya.sync(function(state, id)
+	if not (state.running or {})[id] then return end
+	state.helpers = state.helpers or {}
+	state.helpers[id] = state.helpers[id] or {}
+	state.helpers[id].halted = true
+	return state.helpers[id].pid
+end)
+
+-- Asks a helper to stop. On SIGTERM it ends its archiver and removes its partial files, which
+-- Child:start_kill would leave behind.
+local function terminate(pid) Command("kill"):arg(tostring(pid)):status() end
 
 local function failure(kind, message)
 	return { kind = kind, message = message }
@@ -620,7 +673,7 @@ function M:entry(job)
 			or "Automatic previews disabled. Cached previews remain until Lock or Quit.", level = "info", timeout = 5 }
 		return ya.emit("peek", { force = true })
 	end
-	if ({ menu=true, search=true, check=true, edit=true, add=true, rename=true, delete=true, replace=true, save=true, discard=true, create=true, quick=true, metadata=true, damaged=true, names=true, ["edit-member"]=true })[action] then
+	if ({ menu=true, search=true, check=true, edit=true, add=true, rename=true, delete=true, replace=true, save=true, discard=true, create=true, quick=true, metadata=true, damaged=true, names=true, ["edit-member"]=true, ["search-text"]=true, ["extract-matching"]=true })[action] then
 		return require(".actions"):entry(api, action)
 	end
 	if action == "paste" or action == "paste-force" then
@@ -629,6 +682,7 @@ function M:entry(job)
 	-- Only the files: the selection's second value is the current folder.
 	if action == "extract" then return self:extract_archives((selection())) end
 	if action == "extract-to" then return self:extract_to(selection()) end
+	if action == "cancel" then return self:cancel() end
 	if action == "quit" or action == "quit-no-cwd" then
 		if not require(".actions"):before_close(api) then return end
 		for root in pairs(cache_dirs()) do
@@ -841,10 +895,30 @@ function M:Read(job)
 	end)
 end
 
--- Copies and Save As print progress before the final report or archive path.
-local function copied(request, on_bytes)
+-- Stops the running operation, or the one the user picks from several.
+function M:cancel()
+	local running, choice = operations(), 1
+	if #running == 0 then
+		return ya.notify { title = "Zippity", content = "No archive operation is running.", level = "info", timeout = 4 }
+	end
+	if #running > 1 then
+		local cands = {}
+		for i = 1, math.min(#running, 9) do cands[i] = { on = tostring(i), desc = "Cancel" .. running[i].label } end
+		choice = ya.which { cands = cands }
+		if not choice then return end
+	end
+	local pid = halt(running[choice].id)
+	if pid then terminate(pid) end
+end
+
+-- Runs a request that can take a while. The helper prints progress before its result. `shown`
+-- is the operation's number in the header, by which it can be cancelled.
+local function copied(request, on_bytes, shown)
+	if shown and track(shown) then return nil, failure("cancelled", "Cancelled") end
 	local child, spawn_err = spawn(request)
 	if not child then return nil, spawn_err end
+	-- A cancellation that came while the helper started found no process to stop.
+	if shown and track(shown, child:id()) then terminate(child:id()) end
 	local done, copy_err
 	while true do
 		local line, event = child:read_line()
@@ -856,10 +930,10 @@ local function copied(request, on_bytes)
 		local value = ya.json_decode(line)
 		if event == 1 then
 			copy_err = helper_error(value) or failure("io", "Archive helper failed")
-		elseif value and (value.done or value.path) then
+		elseif value and value.bytes then
+			if on_bytes then on_bytes(value.bytes) end
+		elseif value then
 			done = value
-		elseif value and value.bytes and on_bytes then
-			on_bytes(value.bytes)
 		end
 	end
 	local status = child:wait()
@@ -926,8 +1000,15 @@ function M:paste(cwd, force)
 	return self:unpack(targets, force)
 end
 
+-- Asks for patterns and a folder, and extracts the members that match one into it.
+function M:extract_matching(files, cwd)
+	local value, event = ya.input { pos = { "center", w = 65 }, title = "Extract members matching, such as *.jpg docs/**", history = "" }
+	local patterns = event == 1 and globs(value) or {}
+	if #patterns > 0 then return self:extract_to(files, cwd, patterns) end
+end
+
 -- Asks for a folder and unpacks the selected archives into it.
-function M:extract_to(files, cwd)
+function M:extract_to(files, cwd, patterns)
 	local value, event = ya.input { pos = { "center", w = 65 }, title = "Extract into folder",
 		value = cwd.spec.is_regular and tostring(cwd.path) or "", history = "" }
 	if event ~= 1 or value == "" then return end
@@ -943,13 +1024,13 @@ function M:extract_to(files, cwd)
 	if not folder.spec.is_regular then return notify(failure("unsupported", "Extract into a local folder")) end
 	local existing = stat_through(folder)
 	if existing and not existing.is_dir then return notify(failure("exists", "The destination is not a folder")) end
-	return self:extract_archives(files, folder)
+	return self:extract_archives(files, folder, patterns)
 end
 
 -- Unpacks whole archives beside themselves, or into `folder`, which is made if it is
 -- missing. A single top-level member lands as it is; several go into a folder named after
--- the archive. Free names keep existing files.
-function M:extract_archives(files, folder)
+-- the archive. Free names keep existing files. `patterns` leave out what matches none.
+function M:extract_archives(files, folder, patterns)
 	-- Every archive opens before any folder is made, so a later failure leaves none behind.
 	local plans = {}
 	for _, url in ipairs(files) do
@@ -961,9 +1042,11 @@ function M:extract_archives(files, folder)
 		if not record then return notify(err) end
 		-- Members encrypted under plain headers list without a password but cannot be copied.
 		if record.encrypted and not password(record.source.archive) and not prompt(record.source.archive) then return end
-		local top = lookup(archive, "", true) or {}
-		if #top == 0 then return notify(failure("empty", "The archive has no members to extract")) end
-		plans[#plans + 1] = { url = url, record = record, top = top }
+		local top = patterns and subtree(archive, "", patterns)[""] or lookup(archive, "", true) or {}
+		if #top == 0 then return notify(failure("empty", patterns and "No member matches" or "The archive has no members to extract")) end
+		-- A nested archive goes by the path it is shown under, which leads to the archives around it.
+		plans[#plans + 1] = { url = url, record = record, top = top,
+			key = require(".actions"):is_nested(archive) and archive or record.source.archive }
 	end
 	if folder and not stat_through(folder) then
 		local ok, create_err = fs.create("dir_all", folder)
@@ -981,10 +1064,10 @@ function M:extract_archives(files, folder)
 			if not ok then return notify(failure("extract", tostring(create_err))) end
 			into = named
 		end
-		local root = Url("zippity://archive/" .. plan.record.source.archive)
+		local root = Url("zippity://archive/" .. plan.key)
 		for _, entry in ipairs(plan.top) do
 			local name = entry.path:match("[^/]+$")
-			targets[#targets + 1] = { source = root:join(name), target = into:join(name) }
+			targets[#targets + 1] = { source = root:join(name), target = into:join(name), patterns = patterns }
 		end
 	end
 	return self:unpack(targets, false)
@@ -1020,10 +1103,10 @@ function M:unpack(targets, force)
 	end
 	-- Each selected item resolves its archive once and fetches what lies inside it in one
 	-- round trip to the main thread, instead of several for every member.
-	local function plan(source, target, root)
+	local function plan(source, target, root, patterns)
 		local item, err = locate(source)
 		if not item then return false, fs_error(err) end
-		local children = item.entry.directory and subtree(item.archive, item.member) or {}
+		local children = item.entry.directory and subtree(item.archive, item.member, patterns) or {}
 		local passwords = secrets(item.archive)
 		local function copy(entry, path)
 			taken[path] = true
@@ -1082,11 +1165,14 @@ function M:unpack(targets, force)
 	local function stop(err)
 		if shown then progress(shown) end
 		ya.emit("refresh", {})
+		if err.kind == "cancelled" then
+			return ya.notify { title = "Zippity", content = "Extraction cancelled. Members copied before that remain.", level = "info", timeout = 5 }
+		end
 		notify(failure("extract", tostring(err) .. ". Extraction stopped; earlier copies remain"))
 	end
 	ya.notify { title = "Zippity", content = "Extracting selected members. See the task manager for the running operation.", level = "info", timeout = 4 }
 	for _, target in ipairs(targets) do
-		local ok, err = plan(target.source, target.target, tostring(target.target.parent.path))
+		local ok, err = plan(target.source, target.target, tostring(target.target.parent.path), target.patterns)
 		if not ok then return stop(err) end
 	end
 	-- The header shows the share of bytes written. A retried pass writes its bytes again,
@@ -1109,19 +1195,17 @@ function M:unpack(targets, force)
 	shown = progress(nil, "EXTRACT", share)
 	-- The helper copies what it can verify and reports damaged members, members lost
 	-- after damage in their solid stream, and partial copies.
-	local damaged, lost, partial, outside = {}, {}, 0, 0
+	local damaged, lost, undecodable, partial, outside = {}, {}, {}, 0, 0
 	for _, queue in ipairs { order, folders } do
 		for _, batch in ipairs(queue) do
-			local report, err = copied(batch.request, advance)
-			if not report then return stop(fs_error(err)) end
+			local report, err = copied(batch.request, advance, shown)
+			if not report then return stop(err.kind == "cancelled" and err or fs_error(err)) end
 			local expected = batch.size
-			for _, member in ipairs(report.damaged or {}) do
-				damaged[#damaged + 1] = member
-				expected = expected - (batch.sizes[member] or 0)
-			end
-			for _, member in ipairs(report.lost or {}) do
-				lost[#lost + 1] = member
-				expected = expected - (batch.sizes[member] or 0)
+			for name, list in pairs { damaged = damaged, lost = lost, undecodable = undecodable } do
+				for _, member in ipairs(report[name] or {}) do
+					list[#list + 1] = member
+					expected = expected - (batch.sizes[member] or 0)
+				end
 			end
 			partial = partial + #(report.partial or {})
 			outside = outside + #(report.skipped or {})
@@ -1131,13 +1215,17 @@ function M:unpack(targets, force)
 	progress(shown)
 	ya.emit("refresh", {})
 	local links = outside > 0 and string.format(". Skipped %d %s pointing outside the destination", outside, outside == 1 and "link" or "links") or ""
-	if #damaged + #lost > 0 then
+	if #damaged + #lost + #undecodable > 0 then
 		local skipped, counts = {}, {}
-		for _, list in ipairs { damaged, lost } do
+		for _, list in ipairs { damaged, lost, undecodable } do
 			for _, member in ipairs(list) do skipped[#skipped + 1] = member end
 		end
 		if #damaged > 0 then counts[#counts + 1] = #damaged .. " damaged" end
 		if #lost > 0 then counts[#counts + 1] = #lost .. " unrecoverable" end
+		if #undecodable > 0 then
+			counts[#counts + 1] = #undecodable .. " undecodable"
+			links = links .. ". This 7zz cannot decode their compression method. Homebrew's build has no RAR decoder; the official 7-Zip build has one"
+		end
 		local names = table.concat(skipped, ", ", 1, math.min(#skipped, 5)) .. (#skipped > 5 and ", ..." or "")
 		local saved = partial > 0 and string.format(". Saved %d unverified partial %s as .damaged", partial, partial == 1 and "copy" or "copies") or ""
 		return ya.notify { title = "Zippity", level = "warn", timeout = 10, content = string.format(
@@ -1267,5 +1355,6 @@ api.materialize = function(url) return M:materialize(url) end
 api.extract = function(job) return M:extract(job) end
 api.seconds, api.stat_at, api.progress = seconds, stat_at, progress
 api.setting, api.helper, api.names = setting, helper, names
+api.extract_matching = function(files, cwd) return M:extract_matching(files, cwd) end
 
 return M

@@ -51,11 +51,11 @@ Command = setmetatable({ PIPED = 1, NULL = 2 }, {
 			end
 			-- A copy prints one line for each run of bytes it wrote, then its report.
 			function child:read_line()
-				assert(self.request.op == "copy_many")
 				if #copy_lines == 0 then return nil, 2 end
 				on_copy_line()
 				return table.remove(copy_lines, 1), 0
 			end
+			function child:id() return 4321 end
 			function child:wait() return { success = true } end
 			function child:wait_with_output()
 				if self.request.op == "list" then
@@ -208,7 +208,7 @@ actions:entry({
 	selection = function() return { Url("/files/a.txt"), Url("/files/b.txt") }, Url("/files") end,
 	setting = function(key) return key == "last_format" and "gz" or nil end,
 	progress = function() end,
-	rpc = function(request) quick = request; return { path = "/files/archive.tar.gz" } end,
+	copied = function(request) quick = request; return { path = "/files/archive.tar.gz" } end,
 }, "quick")
 assert(quick.op == "create" and quick.format == "tar.gz", quick.format)
 -- The menu's encoding choice is stored for the archive, whose listing then starts over.
@@ -325,6 +325,59 @@ dofile("zippity.yazi/main.lua"):unpack({ { source = node("big.bin"),
 assert(table.concat(shares, "|") == " [EXTRACT 0%]  [VERIFY] | [EXTRACT 50%]  [VERIFY] | [EXTRACT 99%]  [VERIFY] ", table.concat(shares, "|"))
 assert(header().text == " [VERIFY] ", "The extraction's label goes when it ends, and the other stays")
 
+-- Alt-c signals the helper of a running operation, whose end then reports no error, and an
+-- operation cancelled between two helpers starts no other.
+local signalled, before = {}, #notifications
+local command = getmetatable(Command).__call
+getmetatable(Command).__call = function(self, program)
+	if program ~= "kill" then return command(self, program) end
+	local kill = {}
+	function kill:arg(value) signalled[#signalled + 1] = value; return self end
+	function kill:status() return { success = true } end
+	return kill
+end
+local cancelling = dofile("zippity.yazi/main.lua")
+state.running, state.helpers = nil, nil
+copy_lines = { { bytes = 50 }, { done = 100 } }
+on_copy_line = function()
+	if #copy_lines == 2 then cancelling:entry { args = { "cancel" } } end
+end
+cx.active.current.hovered, cx.active.current.cwd = { url = Url("/files/x.zip"), stat = {}, cha = {} }, Url("/files")
+cancelling:unpack({ { source = node("big.bin"),
+	target = { path = "/out/big.bin", name = "big.bin", stem = "big", ext = "bin", parent = { path = "/out" } } } }, false)
+assert(#signalled == 1 and signalled[1] == "4321", "The running helper gets the signal")
+assert(not next(state.running) and not next(state.helpers), "A finished operation leaves nothing to cancel")
+cancelling:entry { args = { "cancel" } }
+assert(#signalled == 1 and notifications[#notifications].content:match("No archive operation"))
+getmetatable(Command).__call = command
+
+-- A pattern keeps the files it matches and the folders that hold one.
+local extracted
+state.archives[shapes].children = { [""] = { "a.JPG", "b.txt", "docs", "none" }, docs = { "docs/c.jpg", "docs/in" }, ["docs/in"] = { "docs/in/d.md" }, none = { "none/e.txt" } }
+state.archives[shapes].entries = { [""] = { path = "", directory = true, size = 0 } }
+for _, paths in pairs(state.archives[shapes].children) do
+	for _, path in ipairs(paths) do state.archives[shapes].entries[path] = { path = path, size = 1, directory = state.archives[shapes].children[path] ~= nil } end
+end
+local answers
+ya.input = function() return table.remove(answers, 1), 1 end
+fs.cha, fs.expand_url, fs.create = function() end, function(value) return Url(value) end, function() return true end
+local member_url = Url
+Url = function(path)
+	local inner = path:match("^zippity://archive/files/shapes%.zip/?(.*)$") or path:match("^zippity://archive//files/shapes%.zip/?(.*)$")
+	return inner and node(inner) or member_url(path)
+end
+cancelling.unpack = function(_, targets) extracted = targets end
+for pattern, tops in pairs { ["*.jpg"] = "a.JPG docs", ["docs/*"] = "docs", ["?.txt"] = "b.txt none", ["**/d.* b.t?t"] = "b.txt docs", ["[a]*"] = "" } do
+	answers, extracted = { pattern, "/out" }, {}
+	local source = Url(shapes)
+	source.name, source.parent = "shapes.zip", Url("/files")
+	cancelling:extract_matching({ source }, Url("/files"))
+	local names = {}
+	for i, target in ipairs(extracted) do names[i] = target.source.path:sub(#shapes + 2) end
+	assert(table.concat(names, " ") == tops, pattern .. ": " .. table.concat(names, " "))
+end
+Url = member_url
+
 -- setup() takes a preview limit and a listing time. After it, a changed setting goes to
 -- Yazi's saved state, which hands the settings back on the next start.
 local restore, published
@@ -394,6 +447,20 @@ local opened = "/files/link-to-lapsed.zip"
 state, now = { loading = {}, names = { [opened] = "gbk" } }, 100
 assert(leased:File { url = { path = opened .. "/notes.txt", base = { path = opened }, spec = lapsed_url.spec } })
 assert(state.names[lapsed] == "gbk", "The choice follows the archive to its own path")
+-- Renames are staged so that each finds its new name free, and a circle goes through a name
+-- of its own.
+for _, case in ipairs {
+	{ { "1>2", "2>3", "3>4", "x>y" }, "3>4 2>3 1>2 x>y" },
+	{ { "4>3", "3>2", "2>1" }, "2>1 3>2 4>3" },
+	{ { "a>b", "b>a" }, "a>a.zippity-rename b>a a.zippity-rename>b" },
+	{ { "a>b", "b>c", "c>a", "d>e" }, "a>a.zippity-rename c>a b>c a.zippity-rename>b d>e" },
+} do
+	local moves, order = {}, {}
+	for i, text in ipairs(case[1]) do local from, to = text:match("(.+)>(.+)"); moves[i] = { from = from, to = to } end
+	for i, change in ipairs(actions:rename_order(moves)) do order[i] = change.from .. ">" .. change.to end
+	assert(table.concat(order, " ") == case[2], table.concat(order, " "))
+end
+
 -- Each of the three passwords a user may type is tried, and then the archive stays locked.
 local typed, tried = 0, {}
 ya.input = function() typed = typed + 1; return "password-" .. typed, 1 end
