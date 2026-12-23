@@ -347,8 +347,14 @@ cancelling:unpack({ { source = node("big.bin"),
 	target = { path = "/out/big.bin", name = "big.bin", stem = "big", ext = "bin", parent = { path = "/out" } } } }, false)
 assert(#signalled == 1 and signalled[1] == "4321", "The running helper gets the signal")
 assert(not next(state.running) and not next(state.helpers), "A finished operation leaves nothing to cancel")
+-- A helper that the signal ends before it listens says nothing, which is no failure either.
+copy_lines = { { bytes = 50 } }
+on_copy_line = function() cancelling:entry { args = { "cancel" } } end
+cancelling:unpack({ { source = node("big.bin"),
+	target = { path = "/out/big.bin", name = "big.bin", stem = "big", ext = "bin", parent = { path = "/out" } } } }, false)
+assert(#signalled == 2 and notifications[#notifications].content:match("^Extraction cancelled"))
 cancelling:entry { args = { "cancel" } }
-assert(#signalled == 1 and notifications[#notifications].content:match("No archive operation"))
+assert(#signalled == 2 and notifications[#notifications].content:match("No archive operation"))
 getmetatable(Command).__call = command
 
 -- A pattern keeps the files it matches and the folders that hold one.
@@ -367,7 +373,7 @@ Url = function(path)
 	return inner and node(inner) or member_url(path)
 end
 cancelling.unpack = function(_, targets) extracted = targets end
-for pattern, tops in pairs { ["*.jpg"] = "a.JPG docs", ["docs/*"] = "docs", ["?.txt"] = "b.txt none", ["**/d.* b.t?t"] = "b.txt docs", ["[a]*"] = "" } do
+for pattern, tops in pairs { ["*.jpg"] = "a.JPG docs", ["docs/*"] = "docs", ["?.txt"] = "b.txt none", ["**/d.* b.t?t"] = "b.txt docs", ["**/*.jpg"] = "a.JPG docs", ["[a]*"] = "" } do
 	answers, extracted = { pattern, "/out" }, {}
 	local source = Url(shapes)
 	source.name, source.parent = "shapes.zip", Url("/files")
@@ -450,10 +456,14 @@ assert(state.names[lapsed] == "gbk", "The choice follows the archive to its own 
 -- Renames are staged so that each finds its new name free, and a circle goes through a name
 -- of its own.
 for _, case in ipairs {
-	{ { "1>2", "2>3", "3>4", "x>y" }, "3>4 2>3 1>2 x>y" },
-	{ { "4>3", "3>2", "2>1" }, "2>1 3>2 4>3" },
-	{ { "a>b", "b>a" }, "a>a.zippity-rename b>a a.zippity-rename>b" },
-	{ { "a>b", "b>c", "c>a", "d>e" }, "a>a.zippity-rename c>a b>c a.zippity-rename>b d>e" },
+	{ { "1>2", "2>3", "3>4", "x>y" }, "x>y 3>4 2>3 1>2" },
+	{ { "2>1", "3>2", "4>3" }, "2>1 3>2 4>3" },
+	{ { "a>b", "b>a" }, "b>b.zippity-rename a>b b.zippity-rename>a" },
+	{ { "a>b", "b>c", "c>a", "d>e" }, "d>e c>c.zippity-rename b>c a>b c.zippity-rename>a" },
+	-- A folder that moves makes way for what goes into its old name, and after what leaves it.
+	{ { "a>d/x", "d>e" }, "d>e a>d/x" },
+	{ { "d>e", "d/x>y" }, "d/x>y d>e" },
+	{ { "a>b", "b>a", "c>a/z" }, "a>a.zippity-rename b>a a.zippity-rename>b c>a/z" },
 } do
 	local moves, order = {}, {}
 	for i, text in ipairs(case[1]) do local from, to = text:match("(.+)>(.+)"); moves[i] = { from = from, to = to } end

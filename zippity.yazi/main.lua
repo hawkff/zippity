@@ -201,14 +201,17 @@ local lookup = ya.sync(function(state, archive, member, children)
 end)
 
 -- Reads patterns such as "*.jpg docs/**" into Lua patterns. `*` and `?` stop at a slash, `**`
--- does not. A pattern without a slash is for file names, one with a slash for whole paths.
+-- does not. A pattern without a slash is for file names, one with a slash for whole paths. A
+-- leading `**/` also stands for no folder at all.
 local function globs(text)
 	local result = {}
-	for word in text:lower():gmatch("%S+") do
+	local function add(word)
 		local pattern = word:gsub("[%^%$%(%)%%%.%[%]%+%-]", "%%%0")
 			:gsub("%*+", function(stars) return #stars > 1 and ".*" or "[^/]*" end):gsub("%?", "[^/\128-\191][\128-\191]*")
 		result[#result + 1] = { pattern = "^" .. pattern .. "$", path = word:find("/", 1, true) ~= nil }
+		if word:sub(1, 3) == "**/" and #word > 3 then add(word:sub(4)) end
 	end
+	for word in text:lower():gmatch("%S+") do add(word) end
 	return result
 end
 
@@ -937,6 +940,8 @@ local function copied(request, on_bytes, shown)
 		end
 	end
 	local status = child:wait()
+	-- A signal that came before the helper listened for it ended the helper without a word.
+	if not copy_err and not done and shown and track(shown) then return nil, failure("cancelled", "Cancelled") end
 	if copy_err or not status or not status.success or not done then
 		return nil, copy_err or failure("io", "Archive operation did not complete")
 	end
@@ -1040,13 +1045,13 @@ function M:extract_archives(files, folder, patterns)
 		local archive = tostring(url.path)
 		local record, err = load(archive)
 		if not record then return notify(err) end
+		-- A nested archive goes by the path it is shown under, which leads to the archives around it.
+		local key = require(".actions"):is_nested(archive) and archive or record.source.archive
 		-- Members encrypted under plain headers list without a password but cannot be copied.
-		if record.encrypted and not password(record.source.archive) and not prompt(record.source.archive) then return end
+		if record.encrypted and not password(key) and not prompt(key) then return end
 		local top = patterns and subtree(archive, "", patterns)[""] or lookup(archive, "", true) or {}
 		if #top == 0 then return notify(failure("empty", patterns and "No member matches" or "The archive has no members to extract")) end
-		-- A nested archive goes by the path it is shown under, which leads to the archives around it.
-		plans[#plans + 1] = { url = url, record = record, top = top,
-			key = require(".actions"):is_nested(archive) and archive or record.source.archive }
+		plans[#plans + 1] = { url = url, record = record, top = top, key = key }
 	end
 	if folder and not stat_through(folder) then
 		local ok, create_err = fs.create("dir_all", folder)

@@ -1203,9 +1203,12 @@ pub fn convert(
 /// Splits consecutive renames into passes. The backends apply all the renames of one command
 /// at once, each to the names from before it, so a chain such as `b` to `c` then `a` to `b`
 /// takes one pass. A rename of something that an earlier one moved needs a pass of its own,
-/// unless it only moves the same member on.
+/// unless it only moves the same member on. Each pass has to fit in one command, so its names,
+/// with those of their Finder metadata, stay below `room` bytes; no room keeps every rename
+/// on its own.
 fn rename_passes<'a>(
     renames: impl Iterator<Item = (&'a str, &'a str)>,
+    room: usize,
 ) -> Vec<Vec<(&'a str, &'a str)>> {
     /// Whether `paths` holds `path`, a folder above it, or a member below it.
     fn overlaps(paths: &BTreeSet<&str>, path: &str) -> bool {
@@ -1224,9 +1227,9 @@ fn rename_passes<'a>(
     let (mut from_all, mut to_all, mut bytes) = (BTreeSet::new(), BTreeSet::new(), 0);
     let mut placed: BTreeMap<&str, usize> = BTreeMap::new();
     for (from, to) in renames.filter(|(from, to)| from != to) {
-        // One command must take the whole pass, with room for the members' Finder metadata.
+        // A member's metadata takes up to three more names.
         bytes += 4 * (from.len() + to.len() + 40);
-        let mut new = passes.is_empty() || bytes > 256 * 1024;
+        let mut new = passes.is_empty() || bytes > room;
         if let Some(pass) = passes.last_mut()
             && !new
             && let Some(&at) = placed.get(from)
@@ -1254,6 +1257,10 @@ fn rename_passes<'a>(
         pass.push((from, to));
         from_all.insert(from);
         to_all.insert(to);
+    }
+    // A member that came back to its own name needs no rename.
+    for pass in &mut passes {
+        pass.retain(|(from, to)| from != to);
     }
     passes
 }
@@ -1516,11 +1523,30 @@ pub fn apply(
             continue;
         }
         if let Change::Rename { .. } = batch[0] {
-            let renames = batch.iter().map(|change| match change {
-                Change::Rename { from, to } => (from.as_str(), to.as_str()),
-                _ => unreachable!(),
+            let renames = || {
+                batch.iter().map(|change| match change {
+                    Change::Rename { from, to } => (from.as_str(), to.as_str()),
+                    _ => unreachable!(),
+                })
+            };
+            // A folder can bring the metadata of everything inside it, which may take more
+            // than one command. Then the renames go one by one.
+            let current = engine::list(&working, password)?;
+            let longest = renames().map(|(_, to)| to.len()).max().unwrap_or(0);
+            let metadata: usize = current
+                .metadata
+                .iter()
+                .map(|entry| 2 * entry.original_path.len() + longest + 40)
+                .sum();
+            let folders = renames().any(|(from, _)| {
+                listing::find(&current.entries, from).is_none_or(|entry| entry.directory)
             });
-            for moves in rename_passes(renames) {
+            let room = if folders && metadata > 64 * 1024 {
+                0
+            } else {
+                192 * 1024
+            };
+            for moves in rename_passes(renames(), room) {
                 let current = settle()?;
                 let described = descriptions(&current);
                 let mut pairs = Vec::new();
@@ -1615,15 +1641,13 @@ pub fn apply(
             "Refusing to remove archive header encryption",
         ));
     }
-    index.source.unchanged()?;
-    if crate::cancelled() {
-        return Err(Error::new("cancelled", "Archive save cancelled"));
-    }
     let mode = fs::metadata(&index.source.archive)?.mode() & 0o777;
     fs::set_permissions(&working, fs::Permissions::from_mode(mode))?;
     let saved = fs::File::open(&working)?;
     finder::keep(&index.source.archive, &saved);
     saved.sync_all()?;
+    index.source.unchanged()?;
+    crate::commit()?;
     fs::rename(&working, &index.source.archive)?;
     engine::list(&index.source.archive, password)
 }
@@ -1672,7 +1696,7 @@ mod tests {
     #[test]
     fn renames_share_a_pass_unless_one_builds_on_another() {
         let passes = |renames: &[(&'static str, &'static str)]| -> Vec<Vec<_>> {
-            rename_passes(renames.iter().copied())
+            rename_passes(renames.iter().copied(), 192 * 1024)
         };
         // A chain and unrelated names take one pass, and so does a swap through a free name.
         let chain = [
@@ -1685,6 +1709,14 @@ mod tests {
         assert_eq!(passes(&chain), [chain[..4].to_vec()]);
         let swap = [("a", "t"), ("b", "a"), ("t", "b")];
         assert_eq!(passes(&swap), [[("a", "b"), ("b", "a")]]);
+        assert_eq!(
+            rename_passes(swap.into_iter(), 0),
+            swap.map(|one| vec![one])
+        );
+        assert_eq!(
+            passes(&[("a", "t"), ("t", "a"), ("b", "c")]),
+            [[("b", "c")]]
+        );
         // The folder that a skipped name implies would be lost, so that takes two.
         let through = [("a", "new/t"), ("new/t", "b")];
         assert_eq!(passes(&through), [[through[0]], [through[1]]]);
@@ -1698,9 +1730,9 @@ mod tests {
             assert_eq!(passes(&[first, second]), [[first], [second]]);
         }
         let names: Vec<_> = (0..9000).map(|i| format!("folder/{i:05}")).collect();
-        let long = rename_passes(names.windows(2).rev().map(|w| (&*w[0], &*w[1])));
+        let long = rename_passes(names.windows(2).rev().map(|w| (&*w[0], &*w[1])), 192 * 1024);
         assert_eq!(long.iter().map(Vec::len).sum::<usize>(), 8999);
-        assert!(long.len() < 10, "{}", long.len());
+        assert!(long.len() < 15, "{}", long.len());
     }
 
     #[test]

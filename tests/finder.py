@@ -109,6 +109,22 @@ with tempfile.TemporaryDirectory() as temporary:
         assert archive.read('dir/a') == b'b' and archive.read('__MACOSX/dir/._a') == b'metadata of b', archive.namelist()
         assert archive.read('dir/b') == b'a' and archive.read('__MACOSX/dir/._b') == b'metadata of a', archive.namelist()
 
+    # Two folders trade names, with more metadata than one command takes.
+    heavy = root / 'heavy.zip'
+    with zipfile.ZipFile(heavy, 'w') as out:
+        for folder in 'AB':
+            for number in range(1500):
+                name = f'a rather long name to fill the command {number:04}.txt'
+                out.writestr(f'{folder}/{name}', folder)
+                out.writestr(f'__MACOSX/{folder}/._{name}', 'metadata of ' + folder)
+    revision = call('list', archive=str(heavy))['source']['revision']
+    call('apply', archive=str(heavy), revision=revision, changes=[{'kind': 'rename', 'from': old, 'to': new}
+        for old, new in (('A', 't'), ('B', 'A'), ('t', 'B'))])
+    with zipfile.ZipFile(heavy) as archive:
+        for new, old in ('AB', 'BA'):
+            assert archive.read(f'{new}/{name}').decode() == old
+            assert archive.read(f'__MACOSX/{new}/._{name}').decode() == 'metadata of ' + old
+
     # An added `__MACOSX/a` is no member called `a`, whose metadata stays.
     kept = root / 'kept.zip'
     with zipfile.ZipFile(kept, 'w') as out:

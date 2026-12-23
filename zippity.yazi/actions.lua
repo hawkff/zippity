@@ -272,24 +272,32 @@ local function edited(api, target)
 	return true
 end
 
--- Puts renames in an order in which each finds its new name free. A circle, such as two
--- members that trade names, goes through a name of its own.
+-- Puts renames in an order in which each finds its new name, and the folders above it, free
+-- of a member that is still to move. A circle, such as two members that trade names, goes
+-- through a name of its own. `moves` come sorted, and go from the end, so that a member leaves
+-- a folder before the folder moves.
 function A:rename_order(moves)
 	local holders, changes = {}, {}
 	for _, move in ipairs(moves) do holders[move.from] = move end
-	for _, start in ipairs(moves) do
-		local chain, move = {}, start
-		while move and not move.done do
-			move.done, chain[#chain + 1] = true, move
-			move = holders[move.to]
+	local function holder(path)
+		while path do
+			if holders[path] then return holders[path] end
+			path = path:match("^(.*)/[^/]*$")
 		end
-		local from = start.from
-		if move == start and #chain > 0 then
-			from = from .. ".zippity-rename"
-			changes[1 + #changes] = { kind = "rename", from = start.from, to = from }
+	end
+	for i = #moves, 1, -1 do
+		local chain, move = {}, moves[i]
+		while move and not move.chain do
+			move.chain, chain[#chain + 1] = chain, move
+			move = holder(move.to)
 		end
-		for i = #chain, 1, -1 do
-			changes[1 + #changes] = { kind = "rename", from = i == 1 and from or chain[i].from, to = chain[i].to }
+		if move and move.chain == chain and #chain > 0 then
+			local free = move.from .. ".zippity-rename"
+			changes[1 + #changes] = { kind = "rename", from = move.from, to = free }
+			move.from = free
+		end
+		for at = #chain, 1, -1 do
+			changes[1 + #changes] = { kind = "rename", from = chain[at].from, to = chain[at].to }
 		end
 	end
 	return changes
@@ -663,13 +671,14 @@ function A:entry(api, action)
 		local paths = {}
 		for _, url in ipairs((api.selection())) do
 			local owner, path = api.address(url)
-			if not api.is_archive(url) or owner ~= archive then return api.notify(fail("Select members from this archive only")) end
-			paths[#paths + 1] = path
+			-- A selection left in another folder says nothing about this archive.
+			if api.is_archive(url) and owner == archive then paths[#paths + 1] = path end
 		end
 		if #paths > 1 then
 			table.sort(paths)
 			return self:rename_many(api, archive, paths)
 		end
+		member = paths[1] or member
 		local target = input("New member path", member)
 		if target then return self:stage(api, archive, { { kind = "rename", from = member, to = target } }) end
 	end
